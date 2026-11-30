@@ -46,6 +46,7 @@
 #include "ckptserializer.h"
 #include "constants.h"
 #include "dmtcp.h"
+#include "procselfmaps.h"
 #include "protectedfds.h"
 #include "syscallwrappers.h"
 #include "util.h"
@@ -73,6 +74,77 @@ typedef enum {
 static forked_rc_t forked_ckpt_status = FORKED_CKPT_FAILED;
 static int open_ckpt_to_write(int fd, int pipe_fds[2], char **extcomp_args);
 void mtcp_writememoryareas(int fd) __attribute__((weak));
+
+static pid_t softDirtyTrackedPid = 0;
+
+static bool
+trackPrivatePages(const Area &area)
+{
+  return (area.flags & MAP_ANONYMOUS) && (area.flags & MAP_PRIVATE) &&
+         !(area.flags & MAP_SHARED) && (area.prot & PROT_WRITE);
+}
+
+static bool
+scanSoftDirtyPages()
+{
+  const uint64_t softDirtyBit = UINT64_C(1) << 55;
+  const uint64_t presentOrSwapped = (UINT64_C(1) << 63) | (UINT64_C(1) << 62);
+  const size_t pageSize = Util::pageSize();
+  int fd = _real_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+
+  size_t dirty = 0;
+  size_t clean = 0;
+  uint64_t entries[512];
+  ProcSelfMaps maps;
+  Area area;
+  while (maps.getNextArea(&area)) {
+    if (!trackPrivatePages(area)) {
+      continue;
+    }
+    for (uint64_t page = area.__addr / pageSize, end = area.__endAddr / pageSize;
+         page < end;) {
+      const size_t count = std::min<uint64_t>(end - page,
+                                             sizeof(entries) / sizeof(entries[0]));
+      const size_t bytes = count * sizeof(entries[0]);
+      ssize_t n;
+      do {
+        n = pread(fd, entries, bytes, page * sizeof(entries[0]));
+      } while (n < 0 && errno == EINTR);
+      if (n != static_cast<ssize_t>(bytes)) {
+        _real_close(fd);
+        return false;
+      }
+      for (size_t i = 0; i < count; ++i) {
+        if (entries[i] & presentOrSwapped) {
+          if (entries[i] & softDirtyBit) {
+            ++dirty;
+          } else {
+            ++clean;
+          }
+        }
+      }
+      page += count;
+    }
+  }
+  _real_close(fd);
+  NOTE("Soft-dirty private anonymous pages: dirty={} clean={}", dirty, clean);
+  return true;
+}
+
+static bool
+resetSoftDirtyPages()
+{
+  const int fd = _real_open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  const bool cleared = Util::writeAll(fd, "4", 1) == 1;
+  _real_close(fd);
+  return cleared;
+}
 
 static void
 writeCkptBytes(int fd, const void *buf, size_t count, const char *what)
@@ -410,8 +482,19 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
 {
   TRACE("Thread performing checkpoint.");
   createCkptDir();
+  const char *softDirty = getenv(ENV_VAR_FORK_SOFT_DIRTY);
+  const bool trackSoftDirty = softDirty && Util::strEquals(softDirty, "1") &&
+                              getenv(ENV_VAR_FORKED_CKPT) != NULL;
+  const pid_t pid = _real_getpid();
+  if (trackSoftDirty && softDirtyTrackedPid == pid && !scanSoftDirtyPages()) {
+    WARN(false, "Unable to read soft-dirty pages; writing a full checkpoint");
+  }
   forked_ckpt_status = test_and_prepare_for_forked_ckpt();
   if (forked_ckpt_status == FORKED_CKPT_PARENT) {
+    if (trackSoftDirty) {
+      softDirtyTrackedPid = resetSoftDirtyPages() ? pid : 0;
+      WARN(softDirtyTrackedPid != 0, "Unable to reset soft-dirty tracking");
+    }
     TRACE("*** Using forked checkpointing.\n");
     return;
   }
