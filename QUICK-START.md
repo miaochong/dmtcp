@@ -235,6 +235,33 @@ Options through environment variables:
    or `dmtcp_coordinator`. An alternative to Ctrl+C is to use the kill
    command in `dmtcp_command` or `dmtcp_coordinator`.
 
+## Experimental incremental forked checkpoints
+
+On x86-64 Linux with 4 KiB pages, configure and build DMTCP with forked
+checkpointing and unique checkpoint filenames enabled:
+
+```sh
+./configure --enable-forked-checkpointing --enable-unique-checkpoint-filenames
+make
+DMTCP_INCREMENTAL_CHECKPOINT=1 bin/dmtcp_launch --no-gzip ./my_app
+```
+
+The first checkpoint for each process is a full `.dmtcp` image. Later
+`.dmtcp.delta` images refer to that full image. Soft-dirty bits nominate
+private anonymous pages for reuse, and the writer compares their bytes with
+the base before emitting a reference. If the base is unavailable or tracking
+fails, the next checkpoint is full. Keep the base for each delta you retain.
+
+Expand a delta to its native `.dmtcp` name before using the generated restart
+script. If the full image was moved, pass its new location with `--base`.
+
+```sh
+util/dmtcp_expand_delta.py path/ckpt_app.dmtcp.delta path/ckpt_app.dmtcp
+```
+
+To observe soft-dirty tracking while keeping all images full, set
+`DMTCP_FORK_SOFT_DIRTY=1` in a fork-on build.
+
 ## Checkpointing Open MPI
 
 Verify that `mpirun` works.

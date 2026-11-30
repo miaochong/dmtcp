@@ -46,8 +46,10 @@
 #include "ckptserializer.h"
 #include "constants.h"
 #include "dmtcp.h"
+#include "incrementalckpt.h"
 #include "procselfmaps.h"
 #include "protectedfds.h"
+#include "softdirty.h"
 #include "syscallwrappers.h"
 #include "util.h"
 #include "dmtcp_assert.h"
@@ -73,19 +75,15 @@ typedef enum {
 
 static forked_rc_t forked_ckpt_status = FORKED_CKPT_FAILED;
 static int open_ckpt_to_write(int fd, int pipe_fds[2], char **extcomp_args);
-void mtcp_writememoryareas(int fd) __attribute__((weak));
+void mtcp_writememoryareas(int fd, IncrementalBase *base,
+                           const SoftDirtyRanges &cleanPages) __attribute__((weak));
 
 static pid_t softDirtyTrackedPid = 0;
+static string incrementalBasePath;
+static SoftDirtyRanges cleanPages;
 
 static bool
-trackPrivatePages(const Area &area)
-{
-  return (area.flags & MAP_ANONYMOUS) && (area.flags & MAP_PRIVATE) &&
-         !(area.flags & MAP_SHARED) && (area.prot & PROT_WRITE);
-}
-
-static bool
-scanSoftDirtyPages()
+scanSoftDirtyPages(bool recordRanges)
 {
   const uint64_t softDirtyBit = UINT64_C(1) << 55;
   const uint64_t presentOrSwapped = (UINT64_C(1) << 63) | (UINT64_C(1) << 62);
@@ -101,7 +99,7 @@ scanSoftDirtyPages()
   ProcSelfMaps maps;
   Area area;
   while (maps.getNextArea(&area)) {
-    if (!trackPrivatePages(area)) {
+    if (!isSoftDirtyCandidate(area)) {
       continue;
     }
     for (uint64_t page = area.__addr / pageSize, end = area.__endAddr / pageSize;
@@ -123,6 +121,14 @@ scanSoftDirtyPages()
             ++dirty;
           } else {
             ++clean;
+            if (recordRanges) {
+              const uintptr_t addr = (page + i) * pageSize;
+              if (!cleanPages.empty() && cleanPages.back().end == addr) {
+                cleanPages.back().end += pageSize;
+              } else {
+                cleanPages.push_back({addr, addr + pageSize});
+              }
+            }
           }
         }
       }
@@ -144,6 +150,21 @@ resetSoftDirtyPages()
   const bool cleared = Util::writeAll(fd, "4", 1) == 1;
   _real_close(fd);
   return cleared;
+}
+
+static bool
+supportsIncrementalCheckpoints(const DmtcpCkptHeader &header)
+{
+#if defined(FORKED_CHECKPOINTING) && defined(__x86_64__)
+  const char *gzip = getenv(ENV_VAR_COMPRESSION);
+  return header.elfType == Elf_64 && Util::pageSize() == 4096 &&
+         getenv(ENV_VAR_FORKED_CKPT) && gzip && Util::strEquals(gzip, "0") &&
+         Util::readBooleanEnv(ENV_VAR_UNIQUE_CKPT_PLUGIN, false) &&
+         !Util::readBooleanEnv(ENV_VAR_DISABLE_ALL_PLUGINS, false);
+#else
+  (void)header;
+  return false;
+#endif
 }
 
 static void
@@ -482,18 +503,45 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
 {
   TRACE("Thread performing checkpoint.");
   createCkptDir();
+  const char *incremental = getenv(ENV_VAR_INCREMENTAL_CKPT);
+  const bool forkEnabled = getenv(ENV_VAR_FORKED_CKPT) != NULL;
+  const bool incrementalRequested = incremental && Util::strEquals(incremental, "1");
+  const bool incrementalMode = incrementalRequested && supportsIncrementalCheckpoints(ckptHdr);
+  WARN(!incrementalRequested || incrementalMode,
+       "Incremental checkpoints require x86-64 fork-on, 4 KiB pages, --no-gzip, "
+       "and unique checkpoint filenames; writing a full checkpoint");
   const char *softDirty = getenv(ENV_VAR_FORK_SOFT_DIRTY);
-  const bool trackSoftDirty = softDirty && Util::strEquals(softDirty, "1") &&
-                              getenv(ENV_VAR_FORKED_CKPT) != NULL;
+  const bool trackSoftDirty = incrementalMode ||
+                             (forkEnabled && softDirty && Util::strEquals(softDirty, "1"));
   const pid_t pid = _real_getpid();
-  if (trackSoftDirty && softDirtyTrackedPid == pid && !scanSoftDirtyPages()) {
-    WARN(false, "Unable to read soft-dirty pages; writing a full checkpoint");
+  const string &nativePath = ProcessInfo::instance().getCkptFilename();
+  if (!incrementalMode || softDirtyTrackedPid != pid) {
+    incrementalBasePath.clear();
   }
+  cleanPages.clear();
+  IncrementalBase base;
+  char basePath[PATH_MAX];
+  // Unique checkpoint paths are needed to keep the base immutable.
+  const bool haveBase = incrementalMode && !incrementalBasePath.empty() &&
+                        incrementalBasePath != nativePath &&
+                        realpath(incrementalBasePath.c_str(), basePath) &&
+                        base.open(basePath);
+  bool writeDelta = false;
+  if (trackSoftDirty && softDirtyTrackedPid == pid && (!incrementalMode || haveBase)) {
+    const bool scanned = scanSoftDirtyPages(haveBase);
+    WARN(scanned, "Unable to read soft-dirty pages; writing a full checkpoint");
+    writeDelta = haveBase && scanned;
+  }
+
   forked_ckpt_status = test_and_prepare_for_forked_ckpt();
   if (forked_ckpt_status == FORKED_CKPT_PARENT) {
-    if (trackSoftDirty) {
+    // Deltas reference a single full base. Leave its dirty epoch running.
+    if (trackSoftDirty && !writeDelta) {
       softDirtyTrackedPid = resetSoftDirtyPages() ? pid : 0;
       WARN(softDirtyTrackedPid != 0, "Unable to reset soft-dirty tracking");
+      if (incrementalMode && softDirtyTrackedPid != 0) {
+        incrementalBasePath = nativePath;
+      }
     }
     TRACE("*** Using forked checkpointing.\n");
     return;
@@ -505,8 +553,12 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
   bool use_compression = false;
   int fdCkptFileOnDisk = -1;
   int fd = -1;
+  const bool forkedWriter = forked_ckpt_status == FORKED_CKPT_GRANDCHILD;
+  writeDelta = writeDelta && forkedWriter;
+  const string deltaPath = writeDelta ? nativePath + ".delta" : string();
+  const string tempPath = writeDelta ? deltaPath + ".temp" : ckptFilename;
 
-  fd = perform_open_ckpt_image_fd(ckptFilename.c_str(), &use_compression,
+  fd = perform_open_ckpt_image_fd(tempPath.c_str(), &use_compression,
                                   &fdCkptFileOnDisk);
   ASSERT_NE(-1, fdCkptFileOnDisk,
                       "checkpoint file fd on disk was not initialized");
@@ -514,14 +566,21 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
          "checkpoint fd mismatch without compression: fd={} disk_fd={}", fd,
          fdCkptFileOnDisk);
 
+  if (incrementalMode) {
+    ASSERT(!use_compression, "compression enabled for incremental checkpoints");
+  }
+  if (writeDelta) {
+    base.writePreamble(fd, basePath);
+  }
+
   // Write ckpt header twice. It's read once by dmtcp_restart and again by
   // mtcp_restart.
   writeCkptBytes(fd, &ckptHdr, sizeof(ckptHdr), "restart checkpoint header");
   writeCkptBytes(fd, &ckptHdr, sizeof(ckptHdr), "mtcp checkpoint header");
 
   TRACE("MTCP is about to write checkpoint image: path={}",
-        ckptFilename);
-  mtcp_writememoryareas(fd);
+        tempPath);
+  mtcp_writememoryareas(fd, writeDelta ? &base : NULL, cleanPages);
 
   if (use_compression) {
     /* IF OUT OF DISK SPACE, REPORT IT HERE. */
@@ -533,17 +592,14 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
                  fdCkptFileOnDisk);
   }
 
-  if (forked_ckpt_status == FORKED_CKPT_GRANDCHILD) {
+  if (forkedWriter) {
     /* Now that temp checkpoint file is complete, rename it over old permanent
      * checkpoint file.  Uses rename() syscall, which doesn't change i-nodes.
      * So, gzip process can continue to write to file even after renaming.
      */
-    ASSERT_NE(-1,
-      rename(ProcessInfo::instance().getTempCkptFilename().c_str(),
-             ProcessInfo::instance().getCkptFilename().c_str()),
-      "failed to rename checkpoint image: from={} to={}",
-      ProcessInfo::instance().getTempCkptFilename(),
-      ProcessInfo::instance().getCkptFilename());
+    const string &finalPath = writeDelta ? deltaPath : nativePath;
+    ASSERT_NE(-1, rename(tempPath.c_str(), finalPath.c_str()),
+      "failed to rename checkpoint image: from={} to={}", tempPath, finalPath);
 
     // Use _exit() instead of exit() to avoid popping atexit() handlers
     // registered by the parent process.

@@ -33,10 +33,12 @@
 #include "constants.h"
 #include "dmtcp.h"
 #include "guardpages.h"
+#include "incrementalckpt.h"
 #include "processinfo.h"
 #include "procmapsarea.h"
 #include "procselfmaps.h"
 #include "shareddata.h"
+#include "softdirty.h"
 #include "util.h"
 #include "dmtcp_assert.h"
 
@@ -68,9 +70,12 @@ vector<ProcMapsArea> *nscdAreas = NULL;
 /* Internal routines */
 
 // static void sync_shared_mem(void);
-static void writememoryarea(int fd, Area area);
+static void writememoryarea(int fd, Area area, IncrementalBase *base,
+                            const SoftDirtyRanges &cleanPages);
 static void mtcp_write_anonymous_pages(int fd, Area area,
-                                       bool residencyScanSafe);
+                                       bool residencyScanSafe,
+                                       IncrementalBase *base,
+                                       const SoftDirtyRanges &cleanPages);
 
 static void remap_nscd_areas(const vector<ProcMapsArea> &areas);
 
@@ -155,7 +160,8 @@ writeAreaHeader(int fd, Area *area)
  *
  *****************************************************************************/
 void
-mtcp_writememoryareas(int fd)
+mtcp_writememoryareas(int fd, IncrementalBase *base,
+                      const SoftDirtyRanges &cleanPages)
 {
   Area area;
 
@@ -262,7 +268,7 @@ mtcp_writememoryareas(int fd)
     memcpy(&unchecked_area, &area, sizeof(Area));
     while (Util::getNextNonSkipArea(&unchecked_area, &area)) {
       // the whole thing comes after the restore image
-      writememoryarea(fd, area);
+      writememoryarea(fd, area, base, cleanPages);
     }
   }
 
@@ -325,7 +331,59 @@ mtcp_get_next_page_range(Area *area, size_t *size, int *is_zero)
 }
 
 static void
-mtcp_write_anonymous_pages(int fd, Area area, bool residencyScanSafe)
+writeIncrementalRun(int fd, Area area, IncrementalBase &base,
+                    const SoftDirtyRanges &cleanPages)
+{
+  uintptr_t addr = reinterpret_cast<uintptr_t>(area.addr);
+  const uintptr_t end = addr + area.size;
+  auto clean = std::lower_bound(cleanPages.begin(), cleanPages.end(), addr,
+    [](const SoftDirtyRange &range, uintptr_t start) { return range.end <= start; });
+
+  while (addr < end) {
+    if (clean != cleanPages.end() && addr >= clean->end) {
+      ++clean;
+    }
+    size_t size = end - addr;
+    off_t offset = -1;
+    if (clean != cleanPages.end()) {
+      if (addr < clean->start) {
+        size = std::min(size, clean->start - addr);
+      } else {
+        // Bound a comparison so that a mismatch does not force a whole large
+        // mapping to be written. A clean bit only nominates a candidate.
+        const size_t compareMax = 1024 * 1024;
+        size = std::min(size, clean->end - addr);
+        size = base.range(addr, size, &offset);
+        if (offset >= 0) {
+          size = std::min(size, compareMax);
+          if (!base.matches(offset, reinterpret_cast<const char *>(addr), size)) {
+            offset = -1;
+          }
+        }
+      }
+    }
+
+    Area run = area;
+    run.addr = reinterpret_cast<VA>(addr);
+    run.size = size;
+    run.endAddr = run.addr + size;
+    if (offset >= 0) {
+      run.properties |= DMTCP_INCREMENTAL_REF;
+    }
+    writeAreaHeader(fd, &run);
+    if (offset >= 0) {
+      const auto baseOffset = static_cast<uint64_t>(offset);
+      writeCkptAll(fd, &baseOffset, sizeof(baseOffset), "incremental base offset");
+    } else {
+      writeCkptAll(fd, run.addr, run.size, "anonymous page data");
+    }
+    addr += size;
+  }
+}
+
+static void
+mtcp_write_anonymous_pages(int fd, Area area, bool residencyScanSafe,
+                           IncrementalBase *base, const SoftDirtyRanges &cleanPages)
 {
   // The region is checkpointed as alternating zero / non-zero runs so that
   // unallocated and zero pages cost no image space and need not be faulted in:
@@ -429,12 +487,13 @@ mtcp_write_anonymous_pages(int fd, Area area, bool residencyScanSafe)
     // written region can emit many 4KB headers.  A future compact format (e.g.
     // one parent header + a per-page zero/non-zero bitmap or run-length list)
     // could decouple per-run cost from sizeof(Area).
-    writeAreaHeader(fd, &a);
-
-    if (!is_zero) {
-      writeCkptAll(fd, a.addr, a.size, "anonymous page data");
+    if (!is_zero && base != NULL) {
+      writeIncrementalRun(fd, a, *base, cleanPages);
     } else {
-      if (madvise(a.addr, a.size, MADV_DONTNEED) == -1) {
+      writeAreaHeader(fd, &a);
+      if (!is_zero) {
+        writeCkptAll(fd, a.addr, a.size, "anonymous page data");
+      } else if (madvise(a.addr, a.size, MADV_DONTNEED) == -1) {
         TRACE("error doing madvise(..., MADV_DONTNEED): errno={} addr={} "
               "size={}",
               strerror(errno), (void *)a.addr, (int)a.size);
@@ -446,7 +505,8 @@ mtcp_write_anonymous_pages(int fd, Area area, bool residencyScanSafe)
 }
 
 static void
-writememoryarea(int fd, Area area)
+writememoryarea(int fd, Area area, IncrementalBase *base,
+                const SoftDirtyRanges &cleanPages)
 {
   // TODO(kapil): Verify that we are not doing any operation that might
   // result in a change of memory layout. For example, a call to JALLOC_NEW
@@ -480,6 +540,12 @@ writememoryarea(int fd, Area area)
                            ((area.name[0] == '\0') &&
                             (area.flags & MAP_PRIVATE) &&
                             !(area.flags & MAP_SHARED));
+  // Decide before file-backed or shared areas can be rewritten as anonymous.
+  const auto writerStack = reinterpret_cast<uintptr_t>(&area);
+  if (base && (!isSoftDirtyCandidate(area) ||
+               (area.__addr <= writerStack && writerStack < area.__endAddr))) {
+    base = NULL;
+  }
 
   if ((uint64_t)area.addr == ProcessInfo::instance().restoreBuf.startAddr) {
     return;
@@ -674,11 +740,11 @@ writememoryarea(int fd, Area area)
 
   if ((area.flags & MAP_ANONYMOUS) != 0) {
     // Handle anonymous pages.
-    mtcp_write_anonymous_pages(fd, area, residencyScanSafe);
+    mtcp_write_anonymous_pages(fd, area, residencyScanSafe, base, cleanPages);
   } else if (!jalib::Filesystem::FileExists(area.name)) {
     // Handle non-existing files (deleted file: not residency-safe, so the
     // content scan runs regardless of residencyScanSafe).
-    mtcp_write_anonymous_pages(fd, area, residencyScanSafe);
+    mtcp_write_anonymous_pages(fd, area, residencyScanSafe, NULL, cleanPages);
   } else {
     ASSERT(strlen(area.name) > 0,
            "checkpoint file-backed area has an empty path: addr={} size={}",
