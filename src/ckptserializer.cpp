@@ -46,6 +46,7 @@
 #include "ckptserializer.h"
 #include "constants.h"
 #include "dmtcp.h"
+#include "experimentmetrics.h"
 #include "incrementalckpt.h"
 #include "procselfmaps.h"
 #include "protectedfds.h"
@@ -136,7 +137,9 @@ scanSoftDirtyPages(bool recordRanges)
     }
   }
   _real_close(fd);
-  NOTE("Soft-dirty private anonymous pages: dirty={} clean={}", dirty, clean);
+  if (!ExperimentMetrics::active) {
+    NOTE("Soft-dirty private anonymous pages: dirty={} clean={}", dirty, clean);
+  }
   return true;
 }
 
@@ -170,10 +173,12 @@ supportsIncrementalCheckpoints(const DmtcpCkptHeader &header)
 static void
 writeCkptBytes(int fd, const void *buf, size_t count, const char *what)
 {
+  const int64_t start = ExperimentMetrics::sample();
   ASSERT_EQ(static_cast<ssize_t>(count),
                         Util::writeAll(fd, buf, count),
                         "failed to write checkpoint data: what={} fd={}",
                         what, fd);
+  ExperimentMetrics::recordOutput(start, count, true);
 }
 
 static void
@@ -522,22 +527,43 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
   IncrementalBase base;
   char basePath[PATH_MAX];
   // Unique checkpoint paths are needed to keep the base immutable.
+  const int64_t lookupBegin = incrementalMode && !incrementalBasePath.empty()
+                              ? ExperimentMetrics::sample() : -1;
   const bool haveBase = incrementalMode && !incrementalBasePath.empty() &&
                         incrementalBasePath != nativePath &&
                         realpath(incrementalBasePath.c_str(), basePath) &&
                         base.open(basePath);
+  if (lookupBegin >= 0) {
+    ExperimentMetrics::freezeDetail.baseLookup =
+      ExperimentMetrics::interval(lookupBegin, ExperimentMetrics::sample());
+  }
   bool writeDelta = false;
   if (trackSoftDirty && softDirtyTrackedPid == pid && (!incrementalMode || haveBase)) {
+    const int64_t scanBegin = ExperimentMetrics::sample();
     const bool scanned = scanSoftDirtyPages(haveBase);
+    if (scanBegin >= 0) {
+      ExperimentMetrics::freezeDetail.softScan =
+        ExperimentMetrics::interval(scanBegin, ExperimentMetrics::sample());
+    }
     WARN(scanned, "Unable to read soft-dirty pages; writing a full checkpoint");
     writeDelta = haveBase && scanned;
   }
 
+  const int64_t forkBegin = ExperimentMetrics::sample();
   forked_ckpt_status = test_and_prepare_for_forked_ckpt();
   if (forked_ckpt_status == FORKED_CKPT_PARENT) {
+    if (forkBegin >= 0) {
+      ExperimentMetrics::freezeDetail.fork =
+        ExperimentMetrics::interval(forkBegin, ExperimentMetrics::sample());
+    }
     // Deltas reference a single full base. Leave its dirty epoch running.
     if (trackSoftDirty && !writeDelta) {
+      const int64_t clearBegin = ExperimentMetrics::sample();
       softDirtyTrackedPid = resetSoftDirtyPages() ? pid : 0;
+      if (clearBegin >= 0) {
+        ExperimentMetrics::freezeDetail.softClear =
+          ExperimentMetrics::interval(clearBegin, ExperimentMetrics::sample());
+      }
       WARN(softDirtyTrackedPid != 0, "Unable to reset soft-dirty tracking");
       if (incrementalMode && softDirtyTrackedPid != 0) {
         incrementalBasePath = nativePath;
@@ -547,6 +573,7 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
     return;
   }
 
+  ExperimentMetrics::beginWriter();
   /* fd will either point to the ckpt file to write, or else the write end
    * of a pipe leading to a compression child process.
    */
@@ -570,7 +597,10 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
     ASSERT(!use_compression, "compression enabled for incremental checkpoints");
   }
   if (writeDelta) {
+    const int64_t preambleBegin = ExperimentMetrics::sample();
     base.writePreamble(fd, basePath);
+    ExperimentMetrics::recordOutput(preambleBegin,
+      8 + sizeof(uint32_t) + strlen(basePath) + sizeof(DmtcpCkptHeader), true);
   }
 
   // Write ckpt header twice. It's read once by dmtcp_restart and again by
@@ -580,7 +610,12 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
 
   TRACE("MTCP is about to write checkpoint image: path={}",
         tempPath);
+  const int64_t memdumpBegin = ExperimentMetrics::sample();
   mtcp_writememoryareas(fd, writeDelta ? &base : NULL, cleanPages);
+  if (memdumpBegin >= 0) {
+    ExperimentMetrics::writerDetail.memdump =
+      ExperimentMetrics::interval(memdumpBegin, ExperimentMetrics::sample());
+  }
 
   if (use_compression) {
     /* IF OUT OF DISK SPACE, REPORT IT HERE. */
@@ -600,6 +635,8 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
     const string &finalPath = writeDelta ? deltaPath : nativePath;
     ASSERT_NE(-1, rename(tempPath.c_str(), finalPath.c_str()),
       "failed to rename checkpoint image: from={} to={}", tempPath, finalPath);
+
+    ExperimentMetrics::endWriter(pid, writeDelta);
 
     // Use _exit() instead of exit() to avoid popping atexit() handlers
     // registered by the parent process.

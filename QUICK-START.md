@@ -262,6 +262,19 @@ util/dmtcp_expand_delta.py path/ckpt_app.dmtcp.delta path/ckpt_app.dmtcp
 To observe soft-dirty tracking while keeping all images full, set
 `DMTCP_FORK_SOFT_DIRTY=1` in a fork-on build.
 
+For the full-versus-incremental experiment, set `DMTCP_EXPERIMENT_METRICS=1`
+on both fork-on runs. DMTCP emits per-process `DMTCP_EXP_METRICS` lines on
+standard error. The freeze interval runs from before suspending application
+threads to after resuming them. The background writer reports the memory
+dump interval and emits its record after renaming the completed image.
+Separate fields report fork time, soft-dirty scanning and clearing, base
+lookup and comparison, and output calls. Use `--no-gzip` so the recorded
+metadata and payload byte counts match the image file size.
+
+Measure request-to-completion time outside DMTCP by waiting for the blocking
+checkpoint command to return and for a writer record from every participating
+process. This measures image publication, not storage durability.
+
 ## Checkpointing Open MPI
 
 Verify that `mpirun` works.
