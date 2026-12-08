@@ -184,6 +184,7 @@ struct DeltaCost {
   uint64_t refRuns = 0, literalRuns = 0, onePageRefs = 0;
   uint64_t refBytes = 0, mismatchRuns = 0;
   uint64_t metadataCalls = 0, payloadCalls = 0;
+  uint64_t chainLookups = 0, chainLayerVisits = 0;
   int64_t storageStart = -1;
 };
 
@@ -265,12 +266,13 @@ inline void endWriter(pid_t sourcePid, bool delta)
     " read_chunks=%" PRIu64 " read_bytes=%" PRIu64 " failed_reads=%" PRIu64
     " ref_runs=%" PRIu64 " literal_runs=%" PRIu64 " one_page_refs=%" PRIu64
     " ref_bytes=%" PRIu64 " mismatch_runs=%" PRIu64 " metadata_calls=%" PRIu64
-    " payload_calls=%" PRIu64 " storage_read_bytes=%" PRId64 "\n",
+    " payload_calls=%" PRIu64 " storage_read_bytes=%" PRId64
+    " chain_lookups=%" PRIu64 " chain_layer_visits=%" PRIu64 "\n",
     dmtcp_get_generation(), _real_getpid(), cost.readTime, cost.compareTime,
     cost.occupiedScanTime, cost.metadataTime, cost.payloadTime, cost.readChunks, cost.readBytes,
     cost.failedReads, cost.refRuns, cost.literalRuns, cost.onePageRefs, cost.refBytes,
     cost.mismatchRuns, cost.metadataCalls, cost.payloadCalls,
-    interval(cost.storageStart, storageReadBytes()));
+    interval(cost.storageStart, storageReadBytes()), cost.chainLookups, cost.chainLayerVisits);
   emit(extra, extraLength, sizeof(extra));
   emit(message, length, sizeof(message));
 }

@@ -274,7 +274,9 @@ public:
     // Follow inherited spans to the physical bytes used for verification.
     *offset = -1;
     off_t first = -1, expected = -1;
+    if (ExperimentMetrics::active) ++ExperimentMetrics::cost.chainLookups;
     for (auto &layer : _layers) {
+      if (ExperimentMetrics::active) ++ExperimentMetrics::cost.chainLayerVisits;
       off_t logical, source;
       limit = layer.locate(addr, limit, logical, source);
       if (logical < 0 || (expected >= 0 && logical != expected)) return limit;
