@@ -246,17 +246,30 @@ make
 DMTCP_INCREMENTAL_CHECKPOINT=1 bin/dmtcp_launch --no-gzip ./my_app
 ```
 
-The first checkpoint for each process is a full `.dmtcp` image. Later
-`.dmtcp.delta` images refer to that full image. Soft-dirty bits nominate
-private anonymous pages for reuse, and the writer compares their bytes with
-the base before emitting a reference. If the base is unavailable or tracking
-fails, the next checkpoint is full. Keep the base for each delta you retain.
-The DL2 format groups up to 64 literal or reference spans under one table,
-with a single area header for the occupied range. The expander reads DL1
-and DL2. Older expanders only understand DL1.
+Each process starts with a full `.dmtcp` image. Select the baseline with
+`DMTCP_INCREMENTAL_CHECKPOINT` when launching the application.
+
+| Value | Baseline for later checkpoints | Images needed to expand one delta |
+| --- | --- | --- |
+| `1` (DL2) | First full image in the current series | That full image and the chosen delta |
+| `3` (DL3) | Immediately preceding checkpoint | The full image and every delta up through the chosen one |
+
+In DL3 the continuing process resets its soft-dirty bits after each checkpoint
+fork, before resuming application threads. The writer reuses DL2's span
+encoding and verifies clean private anonymous ranges against their saved bytes
+before emitting a reference. Each DL3 reference is an offset in the immediate
+parent's **expanded** native image. The writer follows older references to read
+the bytes for comparison. It does not expand a whole image during checkpointing.
+If the previous image or a required ancestor is unavailable at the next
+checkpoint, the writer starts a new series with a full image. A failed pagemap
+scan also produces a full image. A failed soft-dirty reset requires a full image
+at the following checkpoint.
 
 Expand a delta to its native `.dmtcp` name before using the generated restart
-script. If the full image was moved, pass its new location with `--base`.
+script. The expander accepts DL1, DL2 and DL3. It follows the recorded absolute paths.
+Use `--base` to override the immediate parent, including with an already
+expanded copy of that parent. For DL3 allow temporary space for two expanded
+images while rebuilding a chain.
 
 ```sh
 util/dmtcp_expand_delta.py path/ckpt_app.dmtcp.delta path/ckpt_app.dmtcp

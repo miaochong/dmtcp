@@ -81,6 +81,8 @@ void mtcp_writememoryareas(int fd, IncrementalBase *base,
 
 static pid_t softDirtyTrackedPid = 0;
 static string incrementalBasePath;
+static bool previousChainedMode = false;
+static DmtcpCkptHeader previousCheckpointHeader;
 static SoftDirtyRanges cleanPages;
 
 static bool
@@ -510,7 +512,9 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
   createCkptDir();
   const char *incremental = getenv(ENV_VAR_INCREMENTAL_CKPT);
   const bool forkEnabled = getenv(ENV_VAR_FORKED_CKPT) != NULL;
-  const bool incrementalRequested = incremental && Util::strEquals(incremental, "1");
+  const bool chained = incremental && Util::strEquals(incremental, "3");
+  const bool incrementalRequested = chained ||
+                                    (incremental && Util::strEquals(incremental, "1"));
   const bool incrementalMode = incrementalRequested && supportsIncrementalCheckpoints(ckptHdr);
   WARN(!incrementalRequested || incrementalMode,
        "Incremental checkpoints require x86-64 fork-on, 4 KiB pages, --no-gzip, "
@@ -520,9 +524,10 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
                              (forkEnabled && softDirty && Util::strEquals(softDirty, "1"));
   const pid_t pid = _real_getpid();
   const string &nativePath = ProcessInfo::instance().getCkptFilename();
-  if (!incrementalMode || softDirtyTrackedPid != pid) {
+  if (!incrementalMode || softDirtyTrackedPid != pid || chained != previousChainedMode) {
     incrementalBasePath.clear();
   }
+  previousChainedMode = chained;
   cleanPages.clear();
   IncrementalBase base;
   char basePath[PATH_MAX];
@@ -531,8 +536,13 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
                               ? ExperimentMetrics::sample() : -1;
   const bool haveBase = incrementalMode && !incrementalBasePath.empty() &&
                         incrementalBasePath != nativePath &&
+                        (!chained || incrementalBasePath != nativePath + ".delta") &&
                         realpath(incrementalBasePath.c_str(), basePath) &&
-                        base.open(basePath);
+                        base.open(basePath, chained, chained ? &previousCheckpointHeader : nullptr);
+  if (chained && incrementalMode && !incrementalBasePath.empty() && !haveBase) {
+    WARN(false, "Previous DL3 checkpoint chain is unavailable; starting a full image: {}",
+         incrementalBasePath);
+  }
   if (lookupBegin >= 0) {
     ExperimentMetrics::freezeDetail.baseLookup =
       ExperimentMetrics::interval(lookupBegin, ExperimentMetrics::sample());
@@ -556,8 +566,8 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
       ExperimentMetrics::freezeDetail.fork =
         ExperimentMetrics::interval(forkBegin, ExperimentMetrics::sample());
     }
-    // Deltas reference a single full base. Leave its dirty epoch running.
-    if (trackSoftDirty && !writeDelta) {
+    // DL2 keeps the full-image epoch. DL3 starts a new epoch at each fork.
+    if (trackSoftDirty && (chained || !writeDelta)) {
       const int64_t clearBegin = ExperimentMetrics::sample();
       softDirtyTrackedPid = resetSoftDirtyPages() ? pid : 0;
       if (clearBegin >= 0) {
@@ -566,7 +576,8 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
       }
       WARN(softDirtyTrackedPid != 0, "Unable to reset soft-dirty tracking");
       if (incrementalMode && softDirtyTrackedPid != 0) {
-        incrementalBasePath = nativePath;
+        incrementalBasePath = writeDelta ? nativePath + ".delta" : nativePath;
+        if (chained) previousCheckpointHeader = ckptHdr;
       }
     }
     TRACE("*** Using forked checkpointing.\n");
@@ -581,6 +592,12 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
   int fdCkptFileOnDisk = -1;
   int fd = -1;
   const bool forkedWriter = forked_ckpt_status == FORKED_CKPT_GRANDCHILD;
+  if (chained) {
+    // The snapshot (or a synchronous fallback) cannot resume the live
+    // parent's pagemap epoch. Its next checkpoint must establish a full base.
+    softDirtyTrackedPid = 0;
+    incrementalBasePath.clear();
+  }
   writeDelta = writeDelta && forkedWriter;
   const string deltaPath = writeDelta ? nativePath + ".delta" : string();
   const string tempPath = writeDelta ? deltaPath + ".temp" : ckptFilename;

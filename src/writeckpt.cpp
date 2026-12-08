@@ -394,7 +394,7 @@ writeIncrementalRun(int fd, Area area, IncrementalBase &base,
         if (offset >= 0) {
           size = std::min(size, compareMax);
           const int64_t compareBegin = ExperimentMetrics::sample();
-          const bool matches = base.matches(offset, reinterpret_cast<const char *>(addr), size);
+          const bool matches = base.matchesCurrentRange(reinterpret_cast<const char *>(addr), size);
           ExperimentMetrics::addDuration(ExperimentMetrics::writerDetail.compare, compareBegin);
           if (!matches) {
             if (ExperimentMetrics::active) ++ExperimentMetrics::cost.mismatchRuns;

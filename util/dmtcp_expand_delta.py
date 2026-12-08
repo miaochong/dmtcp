@@ -12,6 +12,7 @@ import tempfile
 
 DELTA_V1 = b"DMTCPDL1"
 DELTA_V2 = b"DMTCPDL2"
+DELTA_V3 = b"DMTCPDL3"
 SPAN = struct.Struct("=QQ")
 MAX_SPANS = 64
 SPAN_TABLE = 0x10
@@ -66,7 +67,7 @@ def read_native_header(source, description):
 
 def read_preamble(delta):
     magic = read_exact(delta, 8, "delta magic")
-    if magic not in (DELTA_V1, DELTA_V2):
+    if magic not in (DELTA_V1, DELTA_V2, DELTA_V3):
         raise ImageError("this file is not a DMTCP delta")
     path_size = U32.unpack(read_exact(delta, U32.size, "base path length"))[0]
     if not 0 < path_size <= MAX_PATH_SIZE:
@@ -111,7 +112,7 @@ def expand_areas(delta, base, base_size, output, magic):
         if size == 0 or end != addr + size:
             raise ImageError(f"invalid memory range at {addr:#x}")
 
-        if properties == ANON_CHILD | SPAN_TABLE and magic == DELTA_V2:
+        if properties == ANON_CHILD | SPAN_TABLE and magic in (DELTA_V2, DELTA_V3):
             required = MAP_PRIVATE | MAP_ANONYMOUS
             if flags & (required | MAP_SHARED) != required or addr % AREA_SIZE:
                 raise ImageError(f"invalid span table at {addr:#x}")
@@ -156,9 +157,42 @@ def expand(delta_path, output_path, base_override):
     if os.path.lexists(output_path):
         raise FileExistsError(f"output already exists: {output_path}")
 
+    # Walk toward the native root first, then expand in generation order.
+    # Keep only the immediate expanded parent while rebuilding its child.
+    chain = []
+    seen = set()
+    current = delta_path
+    while True:
+        with open(current, "rb") as delta:
+            info = os.fstat(delta.fileno())
+            identity = (info.st_dev, info.st_ino)
+            if identity in seen:
+                raise ImageError("cycle in checkpoint ancestry")
+            seen.add(identity)
+            magic, recorded, _ = read_preamble(delta)
+        parent = Path(base_override if not chain and base_override is not None else recorded)
+        chain.append(current)
+        if magic != DELTA_V3:
+            break
+        with open(parent, "rb") as source:
+            if source.read(8) != DELTA_V3:
+                break
+        current = parent
+
+    with tempfile.TemporaryDirectory(prefix=".dmtcp-chain-", dir=output_path.parent) as scratch:
+        for i, child in enumerate(reversed(chain)):
+            last = i + 1 == len(chain)
+            destination = output_path if last else Path(scratch) / str(i)
+            expand_one(child, destination, parent, last)
+            if i:
+                parent.unlink()
+            parent = destination
+
+
+def expand_one(delta_path, output_path, parent, final):
     with open(delta_path, "rb") as delta:
-        magic, base_path, expected_header = read_preamble(delta)
-        with open(base_override if base_override is not None else base_path, "rb") as base:
+        magic, _, expected_header = read_preamble(delta)
+        with open(parent, "rb") as base:
             base_stat = os.fstat(base.fileno())
             if not stat.S_ISREG(base_stat.st_mode):
                 raise ImageError("the base image must be a regular file")
@@ -184,7 +218,8 @@ def expand(delta_path, output_path, base_override):
                     output.write(current_header)
                     expand_areas(delta, base, base_stat.st_size, output, magic)
                     output.flush()
-                    os.fsync(output.fileno())
+                    if final:
+                        os.fsync(output.fileno())
                 os.link(temporary_path, output_path)
             finally:
                 if temporary_path is not None:
@@ -195,7 +230,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("delta", type=Path, help="experimental DMTCP delta to expand")
     parser.add_argument("output", type=Path, help="path for the new native .dmtcp image")
-    parser.add_argument("--base", type=Path, help="use this path for a moved base image")
+    parser.add_argument("--base", type=Path, help="override the recorded immediate parent path")
     args = parser.parse_args()
     try:
         expand(args.delta, args.output, args.base)
