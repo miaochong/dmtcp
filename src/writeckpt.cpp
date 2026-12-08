@@ -366,6 +366,7 @@ writeIncrementalRun(int fd, Area area, IncrementalBase &base,
           const bool matches = base.matches(offset, reinterpret_cast<const char *>(addr), size);
           ExperimentMetrics::addDuration(ExperimentMetrics::writerDetail.compare, compareBegin);
           if (!matches) {
+            if (ExperimentMetrics::active) ++ExperimentMetrics::cost.mismatchRuns;
             offset = -1;
           }
         }
@@ -378,6 +379,13 @@ writeIncrementalRun(int fd, Area area, IncrementalBase &base,
     run.endAddr = run.addr + size;
     if (offset >= 0) {
       run.properties |= DMTCP_INCREMENTAL_REF;
+      if (ExperimentMetrics::active) {
+        ++ExperimentMetrics::cost.refRuns;
+        ExperimentMetrics::cost.refBytes += size;
+        if (size == MTCP_PAGE_SIZE) ++ExperimentMetrics::cost.onePageRefs;
+      }
+    } else if (ExperimentMetrics::active) {
+      ++ExperimentMetrics::cost.literalRuns;
     }
     writeAreaHeader(fd, &run);
     if (offset >= 0) {
@@ -467,6 +475,7 @@ mtcp_write_anonymous_pages(int fd, Area area, bool residencyScanSafe,
               (void *)guardStart, (void *)guardEnd);
     const size_t chunkSize = chunkEnd - addr;
 
+    const int64_t scanBegin = ExperimentMetrics::sample();
     if (dmtcp_infiniband_enabled && dmtcp_infiniband_enabled()) {
       size = chunkSize;
       is_zero = 0;
@@ -485,6 +494,8 @@ mtcp_write_anonymous_pages(int fd, Area area, bool residencyScanSafe,
       a.size = chunkSize;
       mtcp_get_next_page_range(&a, &size, &is_zero);
     }
+
+    ExperimentMetrics::addDuration(ExperimentMetrics::cost.occupiedScanTime, scanBegin);
 
     a.properties = is_zero ? DMTCP_ZERO_PAGE : 0;
     a.properties |= DMTCP_ZERO_PAGE_CHILD_HEADER;

@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -160,6 +161,34 @@ struct WriterDetail
 
 inline WriterDetail writerDetail;
 
+// The split clocks use the libc monotonic clock (vDSO on this host).
+inline int64_t detailClockNs()
+{
+  struct timespec ts;
+  if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+inline int64_t storageReadBytes()
+{
+  char buf[512];
+  if (readProc("/proc/thread-self/io", buf, sizeof(buf)) <= 0) return -1;
+  const char *field = strstr(buf, "read_bytes: ");
+  return field ? strtoll(field + strlen("read_bytes: "), nullptr, 10) : -1;
+}
+
+struct DeltaCost {
+  int64_t readTime = 0, compareTime = 0, metadataTime = 0, payloadTime = 0;
+  int64_t occupiedScanTime = 0;
+  uint64_t readChunks = 0, readBytes = 0, failedReads = 0;
+  uint64_t refRuns = 0, literalRuns = 0, onePageRefs = 0;
+  uint64_t refBytes = 0, mismatchRuns = 0;
+  uint64_t metadataCalls = 0, payloadCalls = 0;
+  int64_t storageStart = -1;
+};
+
+inline DeltaCost cost;
+
 inline void addDuration(int64_t &duration, int64_t start)
 {
   if (start >= 0) {
@@ -173,10 +202,16 @@ inline void addDuration(int64_t &duration, int64_t start)
 inline void recordOutput(int64_t start, size_t count, bool metadata)
 {
   if (start >= 0) {
+    const int64_t before = writerDetail.output;
     addDuration(writerDetail.output, start);
+    const int64_t elapsed = writerDetail.output - before;
     if (metadata) {
+      cost.metadataTime += elapsed;
+      ++cost.metadataCalls;
       writerDetail.metadata += count;
     } else {
+      cost.payloadTime += elapsed;
+      ++cost.payloadCalls;
       writerDetail.payload += count;
     }
   }
@@ -186,6 +221,8 @@ inline void beginWriter()
 {
   if (active) {
     writerDetail = {};
+    cost = {};
+    cost.storageStart = storageReadBytes();
     writerDetail.initial = resources();
     writerDetail.start = clockNs();
     writerDetail.initial.cpu = clockNs(CLOCK_THREAD_CPUTIME_ID);
@@ -221,6 +258,20 @@ inline void endWriter(pid_t sourcePid, bool delta)
     interval(first.voluntary, final.voluntary),
     interval(first.involuntary, final.involuntary),
     writerDetail.metadata, writerDetail.payload);
+  char extra[1024];
+  const int extraLength = snprintf(extra, sizeof(extra),
+    "DMTCP_DELTA_COST gen=%u pid=%d read_ns=%" PRId64 " byte_compare_ns=%" PRId64
+    " occupied_scan_ns=%" PRId64 " metadata_output_ns=%" PRId64 " payload_output_ns=%" PRId64
+    " read_chunks=%" PRIu64 " read_bytes=%" PRIu64 " failed_reads=%" PRIu64
+    " ref_runs=%" PRIu64 " literal_runs=%" PRIu64 " one_page_refs=%" PRIu64
+    " ref_bytes=%" PRIu64 " mismatch_runs=%" PRIu64 " metadata_calls=%" PRIu64
+    " payload_calls=%" PRIu64 " storage_read_bytes=%" PRId64 "\n",
+    dmtcp_get_generation(), _real_getpid(), cost.readTime, cost.compareTime,
+    cost.occupiedScanTime, cost.metadataTime, cost.payloadTime, cost.readChunks, cost.readBytes,
+    cost.failedReads, cost.refRuns, cost.literalRuns, cost.onePageRefs, cost.refBytes,
+    cost.mismatchRuns, cost.metadataCalls, cost.payloadCalls,
+    interval(cost.storageStart, storageReadBytes()));
+  emit(extra, extraLength, sizeof(extra));
   emit(message, length, sizeof(message));
 }
 

@@ -12,6 +12,7 @@
 
 #include "dmtcp.h"
 #include "dmtcp_assert.h"
+#include "experimentmetrics.h"
 #include "procmapsarea.h"
 #include "syscallwrappers.h"
 #include "util.h"
@@ -124,9 +125,24 @@ public:
     char buffer[4 * MTCP_PAGE_SIZE];
     while (length > 0) {
       const size_t count = std::min(length, sizeof(buffer));
-      if (!readAt(offset, buffer, count) || memcmp(buffer, bytes, count) != 0) {
-        return false;
+      const bool measure = ExperimentMetrics::active;
+      const auto begin = measure ? ExperimentMetrics::detailClockNs() : -1;
+      const bool readOk = readAt(offset, buffer, count);
+      const auto fetched = measure ? ExperimentMetrics::detailClockNs() : -1;
+      const bool equal = readOk && memcmp(buffer, bytes, count) == 0;
+      if (measure) {
+        const auto compared = ExperimentMetrics::detailClockNs();
+        auto &cost = ExperimentMetrics::cost;
+        cost.readTime += ExperimentMetrics::interval(begin, fetched);
+        cost.compareTime += ExperimentMetrics::interval(fetched, compared);
+        ++cost.readChunks;
+        if (readOk) {
+          cost.readBytes += count;
+        } else {
+          ++cost.failedReads;
+        }
       }
+      if (!equal) return false;
       offset += count;
       bytes += count;
       length -= count;
