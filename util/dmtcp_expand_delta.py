@@ -10,7 +10,11 @@ import sys
 import tempfile
 
 
-DELTA_MAGIC = b"DMTCPDL1"
+DELTA_V1 = b"DMTCPDL1"
+DELTA_V2 = b"DMTCPDL2"
+SPAN = struct.Struct("=QQ")
+MAX_SPANS = 64
+SPAN_TABLE = 0x10
 NATIVE_SIGNATURE = b"DMTCP_CHECKPOINT_IMAGE_v4.0\n"
 HEADER_SIZE = 4096
 AREA_SIZE = 4096
@@ -61,7 +65,8 @@ def read_native_header(source, description):
 
 
 def read_preamble(delta):
-    if read_exact(delta, len(DELTA_MAGIC), "delta magic") != DELTA_MAGIC:
+    magic = read_exact(delta, 8, "delta magic")
+    if magic not in (DELTA_V1, DELTA_V2):
         raise ImageError("this file is not a DMTCP delta")
     path_size = U32.unpack(read_exact(delta, U32.size, "base path length"))[0]
     if not 0 < path_size <= MAX_PATH_SIZE:
@@ -69,10 +74,29 @@ def read_preamble(delta):
     base_path = os.fsdecode(read_exact(delta, path_size, "base path"))
     if "\0" in base_path or not os.path.isabs(base_path):
         raise ImageError("the recorded base path is not a valid absolute path")
-    return base_path, read_native_header(delta, "recorded base header")
+    return magic, base_path, read_native_header(delta, "recorded base header")
 
 
-def expand_areas(delta, base, base_size, output):
+def expand_spans(delta, base, base_size, output, remaining):
+    while remaining:
+        count, = U64.unpack(read_exact(delta, U64.size, "span count"))
+        if not 1 <= count <= MAX_SPANS:
+            raise ImageError("invalid span count")
+        table = read_exact(delta, count * SPAN.size, "span table")
+        for length, offset in SPAN.iter_unpack(table):
+            if not 0 < length <= remaining or length % AREA_SIZE:
+                raise ImageError("invalid span length")
+            if offset == AREA_END:
+                copy_exact(delta, output, length, "literal pages")
+            else:
+                if offset < 2 * HEADER_SIZE or offset + length > base_size:
+                    raise ImageError("span is outside the base image")
+                base.seek(offset)
+                copy_exact(base, output, length, "referenced base pages")
+            remaining -= length
+
+
+def expand_areas(delta, base, base_size, output, magic):
     while True:
         area = read_exact(delta, AREA_SIZE, "memory area or end marker")
         addr, end, size, _, _, flags, _, _, _, file_size, properties = (
@@ -87,7 +111,17 @@ def expand_areas(delta, base, base_size, output):
         if size == 0 or end != addr + size:
             raise ImageError(f"invalid memory range at {addr:#x}")
 
-        if properties == ANON_CHILD | BASE_REFERENCE:
+        if properties == ANON_CHILD | SPAN_TABLE and magic == DELTA_V2:
+            required = MAP_PRIVATE | MAP_ANONYMOUS
+            if flags & (required | MAP_SHARED) != required or addr % AREA_SIZE:
+                raise ImageError(f"invalid span table at {addr:#x}")
+            header = bytearray(area)
+            U64.pack_into(header, PROPERTIES_OFFSET, ANON_CHILD)
+            output.write(header)
+            expand_spans(delta, base, base_size, output, size)
+            continue
+
+        if properties == ANON_CHILD | BASE_REFERENCE and magic == DELTA_V1:
             required_flags = MAP_PRIVATE | MAP_ANONYMOUS
             if (
                 flags & (required_flags | MAP_SHARED) != required_flags
@@ -123,7 +157,7 @@ def expand(delta_path, output_path, base_override):
         raise FileExistsError(f"output already exists: {output_path}")
 
     with open(delta_path, "rb") as delta:
-        base_path, expected_header = read_preamble(delta)
+        magic, base_path, expected_header = read_preamble(delta)
         with open(base_override if base_override is not None else base_path, "rb") as base:
             base_stat = os.fstat(base.fileno())
             if not stat.S_ISREG(base_stat.st_mode):
@@ -148,7 +182,7 @@ def expand(delta_path, output_path, base_override):
                     temporary_path = output.name
                     output.write(current_header)
                     output.write(current_header)
-                    expand_areas(delta, base, base_stat.st_size, output)
+                    expand_areas(delta, base, base_stat.st_size, output, magic)
                     output.flush()
                     os.fsync(output.fileno())
                 os.link(temporary_path, output_path)

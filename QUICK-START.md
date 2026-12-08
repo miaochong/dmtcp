@@ -251,6 +251,9 @@ The first checkpoint for each process is a full `.dmtcp` image. Later
 private anonymous pages for reuse, and the writer compares their bytes with
 the base before emitting a reference. If the base is unavailable or tracking
 fails, the next checkpoint is full. Keep the base for each delta you retain.
+The DL2 format groups up to 64 literal or reference spans under one table,
+with a single area header for the occupied range. The expander reads DL1
+and DL2. Older expanders only understand DL1.
 
 Expand a delta to its native `.dmtcp` name before using the generated restart
 script. If the full image was moved, pass its new location with `--base`.

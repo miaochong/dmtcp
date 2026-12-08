@@ -80,7 +80,7 @@ public:
 
   void writePreamble(int output, const char *path) const
   {
-    static constexpr char magic[] = "DMTCPDL1";
+    static constexpr char magic[] = "DMTCPDL2";
     const size_t length = strlen(path);
     ASSERT(_fd >= 0 && path[0] == '/' && length <= PATH_MAX,
            "invalid incremental checkpoint base: path={}", path);

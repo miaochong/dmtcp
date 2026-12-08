@@ -67,7 +67,8 @@ typedef enum ProcMapsAreaProperties {
   DMTCP_ZERO_PAGE                  = 0x0001,
   DMTCP_ZERO_PAGE_PARENT_HEADER    = 0x0002,
   DMTCP_ZERO_PAGE_CHILD_HEADER     = 0x0004,
-  DMTCP_INCREMENTAL_REF            = 0x0008 // Only in the separate delta format.
+  DMTCP_INCREMENTAL_REF            = 0x0008, // DL1 reference.
+  DMTCP_INCREMENTAL_SPANS          = 0x0010  // DL2 span table.
 } ProcMapsAreaProperties;
 
 typedef union ProcMapsArea {

@@ -334,12 +334,43 @@ mtcp_get_next_page_range(Area *area, size_t *size, int *is_zero)
   }
 }
 
+// DL2 stores a native child header once per occupied range. Each batch
+// describes consecutive spans, followed by the literal bytes in span order.
+struct DeltaSpanBatch
+{
+  struct Span {
+    uint64_t length;
+    uint64_t baseOffset; // UINT64_MAX denotes a literal.
+  };
+  static constexpr unsigned capacity = 64;
+  uint64_t count = 0;
+  Span spans[capacity];
+
+  void flush(int fd, const char *bytes)
+  {
+    static_assert(sizeof(Span) == 16 && offsetof(DeltaSpanBatch, spans) == 8);
+    writeCkptAll(fd, this, sizeof(count) + count * sizeof(Span),
+                 "delta span table", true);
+    for (unsigned i = 0; i < count; ++i) {
+      if (spans[i].baseOffset == UINT64_MAX) {
+        writeCkptAll(fd, bytes, spans[i].length, "anonymous page data");
+      }
+      bytes += spans[i].length;
+    }
+    count = 0;
+  }
+};
+
 static void
 writeIncrementalRun(int fd, Area area, IncrementalBase &base,
                     const SoftDirtyRanges &cleanPages)
 {
   uintptr_t addr = reinterpret_cast<uintptr_t>(area.addr);
   const uintptr_t end = addr + area.size;
+  area.properties |= DMTCP_INCREMENTAL_SPANS;
+  writeAreaHeader(fd, &area);
+  DeltaSpanBatch batch;
+  uintptr_t batchStart = addr;
   auto clean = std::lower_bound(cleanPages.begin(), cleanPages.end(), addr,
     [](const SoftDirtyRange &range, uintptr_t start) { return range.end <= start; });
 
@@ -373,28 +404,21 @@ writeIncrementalRun(int fd, Area area, IncrementalBase &base,
       }
     }
 
-    Area run = area;
-    run.addr = reinterpret_cast<VA>(addr);
-    run.size = size;
-    run.endAddr = run.addr + size;
-    if (offset >= 0) {
-      run.properties |= DMTCP_INCREMENTAL_REF;
-      if (ExperimentMetrics::active) {
+    if (ExperimentMetrics::active) {
+      if (offset >= 0) {
         ++ExperimentMetrics::cost.refRuns;
         ExperimentMetrics::cost.refBytes += size;
         if (size == MTCP_PAGE_SIZE) ++ExperimentMetrics::cost.onePageRefs;
+      } else {
+        ++ExperimentMetrics::cost.literalRuns;
       }
-    } else if (ExperimentMetrics::active) {
-      ++ExperimentMetrics::cost.literalRuns;
     }
-    writeAreaHeader(fd, &run);
-    if (offset >= 0) {
-      const auto baseOffset = static_cast<uint64_t>(offset);
-      writeCkptAll(fd, &baseOffset, sizeof(baseOffset), "incremental base offset", true);
-    } else {
-      writeCkptAll(fd, run.addr, run.size, "anonymous page data");
-    }
+    batch.spans[batch.count++] = {size, static_cast<uint64_t>(offset)};
     addr += size;
+    if (batch.count == DeltaSpanBatch::capacity || addr == end) {
+      batch.flush(fd, reinterpret_cast<const char *>(batchStart));
+      batchStart = addr;
+    }
   }
 }
 
