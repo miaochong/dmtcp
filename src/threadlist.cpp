@@ -18,6 +18,7 @@
 #include "dmtcp.h"
 #include "dmtcpalloc.h"
 #include "dmtcpworker.h"
+#include "experimentmetrics.h"
 #include "guardpages.h"
 #include "jalloc.h"
 #include "mtcp/mtcp_header.h"
@@ -446,7 +447,10 @@ checkpointhread(void *dummy)
 
     restoreInProgress = false;
 
+    ExperimentMetrics::startCheckpoint();
+    const int64_t freezeStart = ExperimentMetrics::sample();
     ThreadList::suspendThreads();
+    const int64_t suspended = ExperimentMetrics::sample();
 
     TRACE("Release locks and wait for exiting threads to die.");
     DmtcpWorker::releaseLocks();
@@ -466,11 +470,17 @@ checkpointhread(void *dummy)
     /* All other threads halted in 'stopthisthread' routine (they are all
      * in state ST_SUSPENDED).  It's safe to write checkpoint file now.
      */
+    const int64_t prepared = ExperimentMetrics::sample();
     ThreadList::writeCkpt();
+    const int64_t checkpointWritten = ExperimentMetrics::sample();
 
     DmtcpWorker::postCheckpoint();
+    const int64_t post = ExperimentMetrics::sample();
 
     ThreadList::resumeThreads();
+    const int64_t resumed = ExperimentMetrics::sample();
+    ExperimentMetrics::emitFreeze(freezeStart, suspended, prepared,
+                                  checkpointWritten, post, resumed);
   }
 
   return NULL;

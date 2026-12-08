@@ -46,6 +46,7 @@
 #include "ckptserializer.h"
 #include "constants.h"
 #include "dmtcp.h"
+#include "experimentmetrics.h"
 #include "protectedfds.h"
 #include "syscallwrappers.h"
 #include "util.h"
@@ -77,10 +78,12 @@ void mtcp_writememoryareas(int fd) __attribute__((weak));
 static void
 writeCkptBytes(int fd, const void *buf, size_t count, const char *what)
 {
+  const int64_t start = ExperimentMetrics::sample();
   ASSERT_EQ(static_cast<ssize_t>(count),
                         Util::writeAll(fd, buf, count),
                         "failed to write checkpoint data: what={} fd={}",
                         what, fd);
+  ExperimentMetrics::recordOutput(start, count, true);
 }
 
 static void
@@ -410,12 +413,19 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
 {
   TRACE("Thread performing checkpoint.");
   createCkptDir();
+  const pid_t sourcePid = ExperimentMetrics::active ? _real_getpid() : 0;
+  const int64_t forkBegin = ExperimentMetrics::sample();
   forked_ckpt_status = test_and_prepare_for_forked_ckpt();
   if (forked_ckpt_status == FORKED_CKPT_PARENT) {
+    if (forkBegin >= 0) {
+      ExperimentMetrics::freezeDetail.fork =
+        ExperimentMetrics::interval(forkBegin, ExperimentMetrics::sample());
+    }
     TRACE("*** Using forked checkpointing.\n");
     return;
   }
 
+  ExperimentMetrics::beginWriter();
   /* fd will either point to the ckpt file to write, or else the write end
    * of a pipe leading to a compression child process.
    */
@@ -438,7 +448,12 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
 
   TRACE("MTCP is about to write checkpoint image: path={}",
         ckptFilename);
+  const int64_t memdumpBegin = ExperimentMetrics::sample();
   mtcp_writememoryareas(fd);
+  if (memdumpBegin >= 0) {
+    ExperimentMetrics::writerDetail.memdump =
+      ExperimentMetrics::interval(memdumpBegin, ExperimentMetrics::sample());
+  }
 
   if (use_compression) {
     /* IF OUT OF DISK SPACE, REPORT IT HERE. */
@@ -461,6 +476,8 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
       "failed to rename checkpoint image: from={} to={}",
       ProcessInfo::instance().getTempCkptFilename(),
       ProcessInfo::instance().getCkptFilename());
+
+    ExperimentMetrics::endWriter(sourcePid, false);
 
     // Use _exit() instead of exit() to avoid popping atexit() handlers
     // registered by the parent process.

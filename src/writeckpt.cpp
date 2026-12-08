@@ -32,6 +32,7 @@
 #include "jfilesystem.h"
 #include "constants.h"
 #include "dmtcp.h"
+#include "experimentmetrics.h"
 #include "guardpages.h"
 #include "processinfo.h"
 #include "procmapsarea.h"
@@ -75,12 +76,15 @@ static void mtcp_write_anonymous_pages(int fd, Area area,
 static void remap_nscd_areas(const vector<ProcMapsArea> &areas);
 
 static void
-writeCkptAll(int fd, const void *buf, size_t count, const char *what)
+writeCkptAll(int fd, const void *buf, size_t count, const char *what,
+             bool metadata = false)
 {
+  const int64_t start = ExperimentMetrics::sample();
   ASSERT_EQ(static_cast<ssize_t>(count),
                         Util::writeAll(fd, buf, count),
                         "failed to write checkpoint data: what={} fd={}",
                         what, fd);
+  ExperimentMetrics::recordOutput(start, count, metadata);
 }
 
 // Writes 'count' zero bytes, for a range of memory that must not be read.
@@ -141,7 +145,7 @@ writeAreaHeader(int fd, Area *area)
   ASSERT(area->addr + area->size == area->endAddr,
          "invalid checkpoint area bounds: addr={} size={} end={}",
          area->addr, area->size, area->endAddr);
-  writeCkptAll(fd, area, sizeof(*area), "area header");
+  writeCkptAll(fd, area, sizeof(*area), "area header", true);
 }
 
 /*****************************************************************************
@@ -271,7 +275,7 @@ mtcp_writememoryareas(int fd)
 
   area.addr = NULL; // End of data
   area.size = -1; // End of data
-  writeCkptAll(fd, &area, sizeof(area), "end-of-areas marker");
+  writeCkptAll(fd, &area, sizeof(area), "end-of-areas marker", true);
 
   /* That's all folks */
   ASSERT_NE(-1,
