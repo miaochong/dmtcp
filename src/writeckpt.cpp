@@ -19,6 +19,8 @@
  *  <http://www.gnu.org/licenses/>.                                         *
  ****************************************************************************/
 #include <errno.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
@@ -72,7 +74,7 @@ vector<ProcMapsArea> *nscdAreas = NULL;
 
 // static void sync_shared_mem(void);
 static void writememoryarea(int fd, Area area, IncrementalBase *base,
-                            const SoftDirtyRanges &cleanPages);
+                            const SoftDirtyRanges &cleanPages, int writerPagemap);
 static void mtcp_write_anonymous_pages(int fd, Area area,
                                        bool residencyScanSafe,
                                        IncrementalBase *base,
@@ -165,7 +167,7 @@ writeAreaHeader(int fd, Area *area)
  *****************************************************************************/
 void
 mtcp_writememoryareas(int fd, IncrementalBase *base,
-                      const SoftDirtyRanges &cleanPages)
+                      const SoftDirtyRanges &cleanPages, bool trackSnapshot)
 {
   Area area;
 
@@ -264,6 +266,7 @@ mtcp_writememoryareas(int fd, IncrementalBase *base,
         (void *)ProcessInfo::instance().restoreBuf.startAddr,
         ProcessInfo::instance().restoreBuf.endAddr);
   procSelfMaps = new ProcSelfMaps();
+  const int writerPagemap = trackSnapshot ? _real_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC) : -1;
 
   // We must not cause an mmap() here, or the mem regions will not be correct.
   while (procSelfMaps->getNextArea(&area)) {
@@ -272,11 +275,12 @@ mtcp_writememoryareas(int fd, IncrementalBase *base,
     memcpy(&unchecked_area, &area, sizeof(Area));
     while (Util::getNextNonSkipArea(&unchecked_area, &area)) {
       // the whole thing comes after the restore image
-      writememoryarea(fd, area, base, cleanPages);
+      writememoryarea(fd, area, base, cleanPages, writerPagemap);
     }
   }
 
   /* It's now safe to do this, since we're done using writememoryarea() */
+  if (writerPagemap >= 0) _real_close(writerPagemap);
   remap_nscd_areas(*nscdAreas);
 
   area.addr = NULL; // End of data
@@ -384,15 +388,12 @@ writeIncrementalRun(int fd, Area area, IncrementalBase &base,
       if (addr < clean->start) {
         size = std::min(size, clean->start - addr);
       } else {
-        // Bound a comparison so that a mismatch does not force a whole large
-        // mapping to be written. A clean bit only nominates a candidate.
-        const size_t compareMax = 1024 * 1024;
         size = std::min(size, clean->end - addr);
         const int64_t rangeBegin = ExperimentMetrics::sample();
         size = base.range(addr, size, &offset);
         ExperimentMetrics::addDuration(ExperimentMetrics::writerDetail.baseRange, rangeBegin);
-        if (offset >= 0) {
-          size = std::min(size, compareMax);
+        if (offset >= 0 && !base.chained()) {
+          size = std::min(size, size_t(1024 * 1024));
           const int64_t compareBegin = ExperimentMetrics::sample();
           const bool matches = base.matchesCurrentRange(reinterpret_cast<const char *>(addr), size);
           ExperimentMetrics::addDuration(ExperimentMetrics::writerDetail.compare, compareBegin);
@@ -548,9 +549,57 @@ mtcp_write_anonymous_pages(int fd, Area area, bool residencyScanSafe,
   }
 }
 
+// A forked DMTCP writer runs inside the address space it serializes. A VMA
+// touched after the live process reset its bits cannot provide inherited
+// bytes. CRIU's external dumper does not need this second check.
+static bool
+untouchedByWriter(int pagemap, const Area &area)
+{
+#if defined(PAGEMAP_SCAN) && defined(PAGE_IS_SOFT_DIRTY)
+  page_region changed;
+  pm_scan_arg scan = {};
+  scan.size = sizeof(scan);
+  scan.start = area.__addr;
+  scan.end = area.__endAddr;
+  scan.vec = reinterpret_cast<uintptr_t>(&changed);
+  scan.vec_len = 1;
+  scan.max_pages = 1;
+  scan.category_mask = PAGE_IS_SOFT_DIRTY;
+  int n;
+  do {
+    n = _real_syscall(SYS_ioctl, pagemap, PAGEMAP_SCAN, (long)&scan, 0, 0, 0, 0);
+  } while (n < 0 && errno == EINTR);
+  return n == 0 && scan.walk_end == scan.end;
+#else
+  return false;
+#endif
+}
+
+static void
+writeSnapshotArea(int fd, Area area, bool residencyScanSafe, IncrementalBase *base,
+                  const SoftDirtyRanges &cleanPages, int writerPagemap)
+{
+  const off_t start = lseek(fd, 0, SEEK_CUR);
+  ASSERT_NE(-1, start, "DL3 source image must be seekable");
+  const auto oldCost = ExperimentMetrics::cost;
+  const auto oldWriter = ExperimentMetrics::writerDetail;
+  mtcp_write_anonymous_pages(fd, area, residencyScanSafe, base, cleanPages);
+  if (untouchedByWriter(writerPagemap, area)) return;
+
+  // Dump code first touched this VMA while emitting it. Replace tentative
+  // records with literals, and exclude them as a source in the next image.
+  ASSERT_EQ(start, lseek(fd, start, SEEK_SET), "cannot rewind DL3 area");
+  ExperimentMetrics::cost = oldCost;
+  ExperimentMetrics::writerDetail = oldWriter;
+  area.dl3SnapshotSource = 0;
+  mtcp_write_anonymous_pages(fd, area, residencyScanSafe, nullptr, cleanPages);
+  const off_t end = lseek(fd, 0, SEEK_CUR);
+  ASSERT_ERRNO(end >= 0 && ftruncate(fd, end) == 0, "cannot trim replaced DL3 area");
+}
+
 static void
 writememoryarea(int fd, Area area, IncrementalBase *base,
-                const SoftDirtyRanges &cleanPages)
+                const SoftDirtyRanges &cleanPages, int writerPagemap)
 {
   // TODO(kapil): Verify that we are not doing any operation that might
   // result in a change of memory layout. For example, a call to JALLOC_NEW
@@ -586,10 +635,18 @@ writememoryarea(int fd, Area area, IncrementalBase *base,
                             !(area.flags & MAP_SHARED));
   // Decide before file-backed or shared areas can be rewritten as anonymous.
   const auto writerStack = reinterpret_cast<uintptr_t>(&area);
-  if (base && (!isSoftDirtyCandidate(area) ||
-               (area.__addr <= writerStack && writerStack < area.__endAddr))) {
-    base = NULL;
-  }
+  const auto writerTls = reinterpret_cast<uintptr_t>(&errno);
+  const bool candidate = isSoftDirtyCandidate(area) &&
+                         !(area.__addr <= writerStack && writerStack < area.__endAddr);
+  // Only ordinary private anonymous mappings have this tracking contract.
+  // In particular, do not inherit named kernel rings or file/device mappings.
+  const bool trackable = candidate && (area.prot & PROT_READ) && !area.inodenum &&
+                         !(area.__addr <= writerTls && writerTls < area.__endAddr) &&
+                         (!area.name[0] || !strcmp(area.name, "[heap]") ||
+                          !strcmp(area.name, "[stack]") || Util::strStartsWith(area.name, "[anon:"));
+  const bool source = writerPagemap >= 0 && trackable && untouchedByWriter(writerPagemap, area);
+  if (!candidate || (base && base->chained() && !source)) base = nullptr;
+  area.dl3SnapshotSource = source ? dl3SnapshotSource : 0;
 
   if ((uint64_t)area.addr == ProcessInfo::instance().restoreBuf.startAddr) {
     return;
@@ -784,7 +841,11 @@ writememoryarea(int fd, Area area, IncrementalBase *base,
 
   if ((area.flags & MAP_ANONYMOUS) != 0) {
     // Handle anonymous pages.
-    mtcp_write_anonymous_pages(fd, area, residencyScanSafe, base, cleanPages);
+    if (source) {
+      writeSnapshotArea(fd, area, residencyScanSafe, base, cleanPages, writerPagemap);
+    } else {
+      mtcp_write_anonymous_pages(fd, area, residencyScanSafe, base, cleanPages);
+    }
   } else if (!jalib::Filesystem::FileExists(area.name)) {
     // Handle non-existing files (deleted file: not residency-safe, so the
     // content scan runs regardless of residencyScanSafe).

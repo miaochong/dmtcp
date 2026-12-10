@@ -16,6 +16,11 @@ struct SoftDirtyRange
 
 using SoftDirtyRanges = vector<SoftDirtyRange>;
 
+// Only tagged ranges in the preceding image can be inherited by soft-dirty.
+// Old images and ranges modified by the in-process writer can still be read.
+constexpr uint64_t dl3SnapshotSource = UINT64_C(0x44534e4150303031);
+
+
 inline bool
 isSoftDirtyCandidate(const Area &area)
 {

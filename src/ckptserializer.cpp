@@ -19,6 +19,9 @@
  ****************************************************************************/
 
 #include <errno.h>
+#include <linux/fs.h>
+#include <linux/memfd.h>
+#include <sys/ioctl.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -77,7 +80,7 @@ typedef enum {
 static forked_rc_t forked_ckpt_status = FORKED_CKPT_FAILED;
 static int open_ckpt_to_write(int fd, int pipe_fds[2], char **extcomp_args);
 void mtcp_writememoryareas(int fd, IncrementalBase *base,
-                           const SoftDirtyRanges &cleanPages) __attribute__((weak));
+                           const SoftDirtyRanges &cleanPages, bool trackSnapshot) __attribute__((weak));
 
 static pid_t softDirtyTrackedPid = 0;
 static string incrementalBasePath;
@@ -155,6 +158,86 @@ resetSoftDirtyPages()
   const bool cleared = Util::writeAll(fd, "4", 1) == 1;
   _real_close(fd);
   return cleared;
+}
+
+// Only this checkpoint thread writes the witness, once per successful reset.
+// Another clear_refs=4 during the workload invalidates that generation.
+alignas(4096) static volatile unsigned char epochWitness[4096];
+
+#if defined(PAGEMAP_SCAN) && defined(PAGE_IS_SOFT_DIRTY)
+static bool
+collectParentRanges(ProcSelfMaps &maps, int pagemap, int output, size_t &count)
+{
+  const uintptr_t page = reinterpret_cast<uintptr_t>(epochWitness) / 4096;
+  uint64_t entry = 0;
+  if (pread(pagemap, &entry, sizeof(entry), page * sizeof(entry)) != sizeof(entry) ||
+      !(entry & (UINT64_C(1) << 55))) return false;
+
+  Area area;
+  while (maps.getNextArea(&area)) {
+    if (!isSoftDirtyCandidate(area)) continue;
+    page_region runs[128];
+    pm_scan_arg q = {};
+    q.size = sizeof(q);
+    q.end = area.__endAddr;
+    q.vec = reinterpret_cast<uintptr_t>(runs);
+    q.vec_len = sizeof(runs) / sizeof(runs[0]);
+    // Same CRIU exclusions as its private-page pagemap scan, plus dirty pages.
+    q.category_mask = PAGE_IS_PFNZERO | PAGE_IS_FILE | PAGE_IS_SOFT_DIRTY;
+    q.category_inverted = q.category_mask;
+    q.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+    for (q.start = area.__addr; q.start < q.end; q.start = q.walk_end) {
+      int n;
+      do {
+        n = _real_syscall(SYS_ioctl, pagemap, PAGEMAP_SCAN, (long)&q, 0, 0, 0, 0);
+      } while (n < 0 && errno == EINTR);
+      if (n < 0 || q.walk_end <= q.start || q.walk_end > q.end) return false;
+      SoftDirtyRange ranges[128];
+      for (int i = 0; i < n; ++i) ranges[i] = {runs[i].start, runs[i].end};
+      const size_t bytes = n * sizeof(ranges[0]);
+      if (bytes && _real_syscall(SYS_write, output, (long)ranges, bytes, 0, 0, 0, 0)
+                   != static_cast<ssize_t>(bytes)) return false;
+      count += n;
+    }
+  }
+  return true;
+}
+#endif
+
+static bool
+prepareChainedEpoch(bool haveBase, bool &cleared)
+{
+  bool scanned = false;
+  size_t count = 0;
+  int ranges = -1;
+  const auto begin = ExperimentMetrics::sample();
+  // Freeze-time scan writes only to the checkpoint stack and a transient
+  // memfd. Materialize its results in the DMTCP allocator after the reset;
+  // otherwise scanner bookkeeping could erase its own write history.
+  ProcSelfMaps maps;
+#if defined(PAGEMAP_SCAN) && defined(PAGE_IS_SOFT_DIRTY) && defined(SYS_memfd_create)
+  if (haveBase && !Util::readBooleanEnv(ENV_VAR_DISABLE_PAGEMAP_SCAN, false)) {
+    ranges = _real_syscall(SYS_memfd_create, (long)"dl3-clean-ranges", MFD_CLOEXEC, 0, 0, 0, 0, 0);
+    const int pm = _real_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (ranges >= 0 && pm >= 0) scanned = collectParentRanges(maps, pm, ranges, count);
+    if (pm >= 0) _real_close(pm);
+  }
+#endif
+  const auto reset = ExperimentMetrics::sample();
+  cleared = resetSoftDirtyPages();
+  if (cleared) epochWitness[0] = 1;
+  if (begin >= 0) {
+    ExperimentMetrics::freezeDetail.softScan = ExperimentMetrics::interval(begin, reset);
+    ExperimentMetrics::freezeDetail.softClear = ExperimentMetrics::interval(reset, ExperimentMetrics::sample());
+  }
+  if (cleared && scanned) {
+    cleanPages.resize(count);
+    const size_t bytes = count * sizeof(SoftDirtyRange);
+    scanned = lseek(ranges, 0, SEEK_SET) == 0 &&
+              (!bytes || Util::readAll(ranges, cleanPages.data(), bytes) == static_cast<ssize_t>(bytes));
+  }
+  if (ranges >= 0) _real_close(ranges);
+  return cleared && scanned;
 }
 
 static bool
@@ -548,7 +631,12 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
       ExperimentMetrics::interval(lookupBegin, ExperimentMetrics::sample());
   }
   bool writeDelta = false;
-  if (trackSoftDirty && softDirtyTrackedPid == pid && (!incrementalMode || haveBase)) {
+  const bool trackedChain = chained && incrementalMode;
+  bool clearedBeforeFork = false;
+  if (trackedChain) {
+    writeDelta = prepareChainedEpoch(haveBase, clearedBeforeFork);
+    WARN(!haveBase || writeDelta, "Cannot establish clean pages for this epoch; writing full checkpoint");
+  } else if (trackSoftDirty && softDirtyTrackedPid == pid && (!incrementalMode || haveBase)) {
     const int64_t scanBegin = ExperimentMetrics::sample();
     const bool scanned = scanSoftDirtyPages(haveBase);
     if (scanBegin >= 0) {
@@ -566,8 +654,14 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
       ExperimentMetrics::freezeDetail.fork =
         ExperimentMetrics::interval(forkBegin, ExperimentMetrics::sample());
     }
-    // DL2 keeps the full-image epoch. DL3 starts a new epoch at each fork.
-    if (trackSoftDirty && (chained || !writeDelta)) {
+    // DL3 already reset the live process before taking the CoW snapshot.
+    if (trackedChain) {
+      softDirtyTrackedPid = clearedBeforeFork ? pid : 0;
+      if (clearedBeforeFork) {
+        incrementalBasePath = writeDelta ? nativePath + ".delta" : nativePath;
+        previousCheckpointHeader = ckptHdr;
+      }
+    } else if (trackSoftDirty && !writeDelta) {
       const int64_t clearBegin = ExperimentMetrics::sample();
       softDirtyTrackedPid = resetSoftDirtyPages() ? pid : 0;
       if (clearBegin >= 0) {
@@ -577,7 +671,6 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
       WARN(softDirtyTrackedPid != 0, "Unable to reset soft-dirty tracking");
       if (incrementalMode && softDirtyTrackedPid != 0) {
         incrementalBasePath = writeDelta ? nativePath + ".delta" : nativePath;
-        if (chained) previousCheckpointHeader = ckptHdr;
       }
     }
     TRACE("*** Using forked checkpointing.\n");
@@ -628,7 +721,8 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
   TRACE("MTCP is about to write checkpoint image: path={}",
         tempPath);
   const int64_t memdumpBegin = ExperimentMetrics::sample();
-  mtcp_writememoryareas(fd, writeDelta ? &base : NULL, cleanPages);
+  mtcp_writememoryareas(fd, writeDelta ? &base : NULL, cleanPages,
+                        trackedChain && clearedBeforeFork && forkedWriter);
   if (memdumpBegin >= 0) {
     ExperimentMetrics::writerDetail.memdump =
       ExperimentMetrics::interval(memdumpBegin, ExperimentMetrics::sample());

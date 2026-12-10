@@ -16,6 +16,7 @@
 #include "dmtcp_assert.h"
 #include "experimentmetrics.h"
 #include "procmapsarea.h"
+#include "softdirty.h"
 #include "syscallwrappers.h"
 #include "util.h"
 
@@ -100,6 +101,7 @@ public:
     return std::min(limit, size_t(_endAddr - addr));
   }
 
+  bool snapshotSource = false;
   bool inherited = false;
   std::pair<dev_t, ino_t> identity;
   DmtcpCkptHeader header;
@@ -213,6 +215,7 @@ private:
       if (!area.__addr || area.__endAddr <= area.__addr ||
           area.__endAddr - area.__addr != area.size) return false;
       if (area.properties == DMTCP_ZERO_PAGE_PARENT_HEADER) continue;
+      snapshotSource = area.dl3SnapshotSource == dl3SnapshotSource;
 
       constexpr int mask = MAP_PRIVATE | MAP_SHARED | MAP_ANONYMOUS;
       const bool anon = (area.flags & mask) == (MAP_PRIVATE | MAP_ANONYMOUS);
@@ -270,31 +273,24 @@ public:
 
   size_t range(uintptr_t addr, size_t limit, off_t *offset)
   {
-    // Keep the offset in the immediate parent for the emitted reference.
-    // Follow inherited spans to the physical bytes used for verification.
-    *offset = -1;
-    off_t first = -1, expected = -1;
-    if (ExperimentMetrics::active) ++ExperimentMetrics::cost.chainLookups;
-    for (auto &layer : _layers) {
-      if (ExperimentMetrics::active) ++ExperimentMetrics::cost.chainLayerVisits;
-      off_t logical, source;
-      limit = layer.locate(addr, limit, logical, source);
-      if (logical < 0 || (expected >= 0 && logical != expected)) return limit;
-      if (first < 0) first = logical;
-      if (!layer.inherited) {
-        *offset = first;
-        _source = &layer;
-        _physical = source;
-        return limit;
-      }
-      expected = source;
+    // The emitted offset always belongs to the expanded immediate parent.
+    // DL3 needs only its address coverage and provenance, including when
+    // that parent's span itself points to an older image.
+    if (ExperimentMetrics::active) {
+      ++ExperimentMetrics::cost.chainLookups;
+      ++ExperimentMetrics::cost.chainLayerVisits;
     }
+    auto &parent = _layers.front();
+    limit = parent.locate(addr, limit, *offset, _physical);
+    if (_chained && !parent.snapshotSource) *offset = -1;
     return limit;
   }
 
+  bool chained() const { return _chained; }
+
   bool matchesCurrentRange(const char *bytes, size_t length) const
   {
-    return _source->matches(_physical, bytes, length);
+    return _layers.front().matches(_physical, bytes, length);
   }
 
   void writePreamble(int output, const char *path) const
@@ -308,7 +304,6 @@ public:
 
 private:
   list<IncrementalLayer> _layers;
-  IncrementalLayer *_source = nullptr;
   off_t _physical = -1;
   bool _chained = false;
 

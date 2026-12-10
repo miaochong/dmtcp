@@ -114,6 +114,8 @@ typedef union ProcMapsArea {
     uint64_t properties;
 
     char name[FILENAMESIZE];
+    // In existing padding; native readers ignore this DL3 source provenance.
+    uint64_t dl3SnapshotSource;
   };
   char _padding[4096];
 } ProcMapsArea;

@@ -278,6 +278,7 @@ ProcSelfMaps::getNextArea(ProcMapsArea *area)
 
   area->mmapFileSize = -1;
   area->properties = 0;
+  area->dl3SnapshotSource = 0;
 
   return 1;
 }
