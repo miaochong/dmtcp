@@ -47,6 +47,7 @@
 #include "constants.h"
 #include "dmtcp.h"
 #include "experimentmetrics.h"
+#include "freezetrace.h"
 #include "protectedfds.h"
 #include "syscallwrappers.h"
 #include "util.h"
@@ -125,7 +126,7 @@ allow_delivery_of_one_sigchld()
 
 // returns FORKED_PARENT, FORKED_GRANDCHILD, FORKED_CKPT_FAILED
 static forked_rc_t
-double_fork()
+double_fork(bool trace = false)
 {
   pid_t pid;
   // 0. This assumes SIGCHLD is already blocked.  This works during checkpoint.
@@ -136,19 +137,30 @@ double_fork()
   struct sigaction trivial_sigchld_action;
   set_trivial_sigchld_action(&trivial_sigchld_action);
   sigaction(SIGCHLD, &trivial_sigchld_action, &saved_sigchld_action);
+  const auto cpu = trace ? FreezeTrace::clockNs(CLOCK_THREAD_CPUTIME_ID) : -1;
+  if (trace) FreezeTrace::step("fork_setup");
   pid = _real_sys_fork();
   if (pid == -1) {
+    if (trace) FreezeTrace::detail.forkError = errno;
     sigaction(SIGCHLD, &saved_sigchld_action, NULL);
     return FORKED_CKPT_FAILED;
   }
 
   if (pid > 0) {
+    if (trace) {
+      FreezeTrace::step("fork1");
+      FreezeTrace::detail.fork1Cpu = FreezeTrace::interval(
+        cpu, FreezeTrace::clockNs(CLOCK_THREAD_CPUTIME_ID));
+      FreezeTrace::step("before_signal_wait");
+    }
     // 2. Allow delivery of just one SIGCHLD (due to the child that did _exit())
     allow_delivery_of_one_sigchld();
+    if (trace) FreezeTrace::step("sigchld_wait");
 
     // 3. Next, we reap that child process (which is now a zombie).
     int status = 0;
     if (_real_waitpid(pid, &status, 0) == -1) {
+      if (trace) FreezeTrace::detail.forkError = errno;
       WARN_ERRNO(false, "failed to wait for checkpoint child: pid={}", pid);
       sigaction(SIGCHLD, &saved_sigchld_action, NULL);
       return FORKED_CKPT_FAILED;
@@ -159,14 +171,20 @@ double_fork()
       return FORKED_CKPT_FAILED;
     }
 
+    if (trace) FreezeTrace::step("reap");
     // 4. ... and we then restore the original SIGCHLD handler
     sigaction(SIGCHLD, &saved_sigchld_action, NULL);
     return FORKED_CKPT_PARENT;
   } else {
+    const auto begin = trace ? FreezeTrace::now() : -1;
     pid = _real_sys_fork();
     ASSERT_NE(-1, pid, "failed second checkpoint fork");
     if (pid > 0) {
       _exit(EXIT_SUCCESS); // Child process exits, delivers SIGCHLD
+    }
+    if (trace) {
+      FreezeTrace::detail.fork2Return = FreezeTrace::now();
+      FreezeTrace::detail.fork2Begin = begin;
     }
     return FORKED_CKPT_GRANDCHILD;
   }
@@ -318,7 +336,7 @@ test_and_prepare_for_forked_ckpt()
     return FORKED_CKPT_FAILED;
   }
 
-  return double_fork();
+  return double_fork(FreezeTrace::enabled);
 }
 
 int
@@ -413,13 +431,21 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
 {
   TRACE("Thread performing checkpoint.");
   createCkptDir();
+  FreezeTrace::step("dir");
   const pid_t sourcePid = ExperimentMetrics::active ? _real_getpid() : 0;
   const int64_t forkBegin = ExperimentMetrics::sample();
+  FreezeTrace::step("before_fork", forkBegin);
   forked_ckpt_status = test_and_prepare_for_forked_ckpt();
+  if (FreezeTrace::enabled) {
+    if (forked_ckpt_status == FORKED_CKPT_FAILED) FreezeTrace::failure("fork", FreezeTrace::detail.forkError);
+    FreezeTrace::detail.role = forked_ckpt_status == FORKED_CKPT_PARENT ? "parent" :
+      forked_ckpt_status == FORKED_CKPT_GRANDCHILD ? "writer" : "sync";
+  }
   if (forked_ckpt_status == FORKED_CKPT_PARENT) {
     if (forkBegin >= 0) {
-      ExperimentMetrics::freezeDetail.fork =
-        ExperimentMetrics::interval(forkBegin, ExperimentMetrics::sample());
+      const auto forkEnd = ExperimentMetrics::sample();
+      ExperimentMetrics::freezeDetail.fork = ExperimentMetrics::interval(forkBegin, forkEnd);
+      FreezeTrace::step("restore_sigchld", forkEnd);
     }
     TRACE("*** Using forked checkpointing.\n");
     return;
@@ -477,6 +503,8 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
       ProcessInfo::instance().getTempCkptFilename(),
       ProcessInfo::instance().getCkptFilename());
 
+    const auto renamed = FreezeTrace::now();
+    if (FreezeTrace::enabled) FreezeTrace::writer(renamed, ProcessInfo::instance().getCkptFilename().c_str());
     ExperimentMetrics::endWriter(sourcePid, false);
 
     // Use _exit() instead of exit() to avoid popping atexit() handlers

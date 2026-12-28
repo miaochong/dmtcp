@@ -27,6 +27,7 @@
 #include "../jalib/jfilesystem.h"
 #include "../jalib/jsocket.h"
 #include "coordinatorapi.h"
+#include "freezetrace.h"
 #include "kvdb.h"
 #include "pluginmanager.h"
 #include "processinfo.h"
@@ -373,6 +374,11 @@ DmtcpWorker::waitForPreSuspendMessage()
          "unexpected coordinator message while waiting for checkpoint: type={}",
          msg.type);
 
+  const char *traceFlag = getenv("DMTCP_FREEZE_DETAIL");
+  if (traceFlag && strcmp(traceFlag, "1") == 0) {
+    FreezeTrace::request = ExperimentMetrics::clockNs();
+  }
+
   // Coordinator sends some computation information along with the SUSPEND
   // message. Extracting that.
   SharedData::updateGeneration(msg.compGroup.computationGeneration());
@@ -461,16 +467,19 @@ DmtcpWorker::preCheckpoint()
   // initialize local number of peers on this node:
   //   sharedDataHeader->barrierInfo.numCkptPeers
   SharedData::prepareForCkpt();
+  FreezeTrace::step("shared_data");
 
   uint32_t numPeers;
   TRACE("Waiting for DMT_CHECKPOINT barrier");
   CoordinatorAPI::waitForBarrier("DMT:CHECKPOINT", &numPeers);
+  FreezeTrace::step("checkpoint_barrier");
   TRACE("Computation information: numPeers={}", numPeers);
 
   // initialize global number of peers:
   ProcessInfo::instance().numPeers = numPeers;
 
   WorkerState::setCurrentState(WorkerState::CHECKPOINTING);
+  FreezeTrace::step("set_checkpoint_state");
   PluginManager::eventHook(DMTCP_EVENT_PRECHECKPOINT);
 }
 
@@ -493,7 +502,9 @@ DmtcpWorker::postCheckpoint()
       }
     }
 
+    const auto kvBegin = FreezeTrace::now();
     kvdb::set(workerPath, "ProcSelfMaps_JAllocArenas", o.str());
+    if (kvBegin >= 0) FreezeTrace::detail.kvdb = FreezeTrace::now() - kvBegin;
   }
 
 #ifndef FORKED_CHECKPOINTING
@@ -506,10 +517,12 @@ DmtcpWorker::postCheckpoint()
 #endif
 
   WorkerState::setCurrentState(WorkerState::CHECKPOINTED);
+  FreezeTrace::step("report_maps");
 
   // TODO: Merge this barrier with the previous `sendCkptFilename` msg.
   TRACE("Waiting for Write-Ckpt barrier");
   CoordinatorAPI::waitForBarrier("DMT:WriteCkpt");
+  FreezeTrace::step("write_barrier");
 
   // NOTE:  If FORKED_CHECKPOINTING, the grandchild may still be checkpointing.
   //        Grandchild process will do renaming and inform coordinator.
@@ -538,7 +551,9 @@ DmtcpWorker::postCheckpoint()
     _exit(0);
   }
 
+  FreezeTrace::step("send_filename");
   PluginManager::eventHook(DMTCP_EVENT_RESUME);
+  FreezeTrace::step("resume_plugins");
 
   // Inform Coordinator of RUNNING state.
   WorkerState::setCurrentState(WorkerState::RUNNING);

@@ -3,6 +3,7 @@
 
 #include "jfilesystem.h"
 #include "connectionrewirer.h"
+#include "freezetrace.h"
 #include "kernelbufferdrainer.h"
 #include "protectedfds.h"
 #include "socketconnection.h"
@@ -43,11 +44,19 @@ dmtcp_SocketConnList_EventHook(DmtcpEvent_t event, DmtcpEventData_t *data)
     socketConnList = vfork_socketConnList;
     break;
 
-  case DMTCP_EVENT_PRECHECKPOINT:
+  case DMTCP_EVENT_PRECHECKPOINT: {
+    auto t = FreezeTrace::now();
+    auto finish = [&](const char *name) {
+      const auto end = FreezeTrace::now();
+      FreezeTrace::span("socket", name, t, end);
+      t = end;
+    };
     SocketConnList::saveOptions();
+    finish("save_options");
     dmtcp_local_barrier("Socket::Pre_Ckpt");
     SocketConnList::leaderElection();
     dmtcp_local_barrier("Socket::Leader_Election");
+    finish("leader_and_barriers");
 
     // We need a global barrier after registering name-service data so that all
     // our peers have registered their info before we start sending queries.
@@ -56,10 +65,14 @@ dmtcp_SocketConnList_EventHook(DmtcpEvent_t event, DmtcpEventData_t *data)
     SocketConnList::ckptSendQueries();
 
     dmtcp_local_barrier("Socket::Ckpt_Retrieve_Peer_Info");
+    finish("peer_exchange");
     SocketConnList::drainFd();
+    finish("drain");
     dmtcp_local_barrier("Socket::Drain");
     SocketConnList::ckpt();
+    finish("handshake");
     break;
+  }
 
   case DMTCP_EVENT_RESUME:
     SocketConnList::resumeRefill();
@@ -138,8 +151,19 @@ SocketConnList::drain()
   ConnectionList::drain();
 
   // this will block until draining is complete
+  jalib::JMultiSocketProgram::PollStats stats;
+  const auto start = FreezeTrace::now();
   KernelBufferDrainer::instance().monitorSockets(
-    KERNEL_BUFFER_DRAINER_CHECK_FREQ);
+    KERNEL_BUFFER_DRAINER_CHECK_FREQ, FreezeTrace::enabled ? &stats : nullptr);
+  if (FreezeTrace::enabled) {
+    FreezeTrace::span("drain", "monitor", start, FreezeTrace::now());
+    FreezeTrace::pollNs = stats.elapsedNs;
+    FreezeTrace::pollCalls = stats.calls;
+    FreezeTrace::pollTimeouts = stats.timeouts;
+    FreezeTrace::firstPollMs = stats.firstTimeoutMs;
+    FreezeTrace::listeners = stats.listeners;
+    FreezeTrace::dataSockets = stats.dataSockets;
+  }
 
   // handle disconnected sockets
   const map<ConnectionIdentifier, vector<char> > &discn =

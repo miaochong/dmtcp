@@ -515,6 +515,16 @@ jalib::JMultiSocketProgram::setTimeoutInterval(double dblTimeout)
 void
 jalib::JMultiSocketProgram::monitorSockets(double dblTimeout)
 {
+  monitorSockets(dblTimeout, nullptr);
+}
+
+void
+jalib::JMultiSocketProgram::monitorSockets(double dblTimeout, PollStats *stats)
+{
+  if (stats) {
+    stats->listeners = _listenSockets.size();
+    stats->dataSockets = _dataSockets.size();
+  }
   struct timeval tmptime = { 0, 0 };
   struct timeval timeoutBuf;
   struct timeval *timeout;
@@ -620,7 +630,21 @@ jalib::JMultiSocketProgram::monitorSockets(double dblTimeout)
     uint64_t millis = timeout ? ((timeout->tv_sec * (uint64_t)1000) +
                                  (timeout->tv_usec / 1000))
       : -1;
+    struct timespec before, after;
+    const bool timed = stats && clock_gettime(CLOCK_MONOTONIC, &before) == 0;
     int retval = poll((struct pollfd *)&fds[0], fds.size(), millis);
+    if (stats) {
+      const int saved = errno;
+      if (timed && clock_gettime(CLOCK_MONOTONIC, &after) == 0 && stats->elapsedNs >= 0) {
+        stats->elapsedNs += (after.tv_sec - before.tv_sec) * 1000000000LL
+                            + after.tv_nsec - before.tv_nsec;
+      } else {
+        stats->elapsedNs = -1;
+      }
+      if (stats->calls++ == 0) stats->firstTimeoutMs = static_cast<int>(millis);
+      if (retval == 0) ++stats->timeouts;
+      errno = saved;
+    }
 
     if (retval == -1) {
       WARN_ERRNO(retval != -1,

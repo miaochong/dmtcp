@@ -317,6 +317,12 @@ class JMultiSocketProgram
     void addDataSocket(JReaderInterface *sock);
     void addListenSocket(const JSocket &sock);
     void monitorSockets(double timeoutSec = -1);
+    struct PollStats {
+      int64_t elapsedNs = 0;
+      size_t calls = 0, timeouts = 0, listeners = 0, dataSockets = 0;
+      int firstTimeoutMs = -1;
+    };
+    void monitorSockets(double timeoutSec, PollStats *stats);
     virtual void onData(JReaderInterface *sock) = 0;
     virtual void onConnect(const JSocket &sock,
                            const struct sockaddr *remoteAddr,

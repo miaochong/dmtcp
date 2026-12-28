@@ -19,6 +19,7 @@
 #include "dmtcpalloc.h"
 #include "dmtcpworker.h"
 #include "experimentmetrics.h"
+#include "freezetrace.h"
 #include "guardpages.h"
 #include "jalloc.h"
 #include "mtcp/mtcp_header.h"
@@ -341,6 +342,7 @@ ThreadList::writeCkpt()
 {
   // Remove stale threads from activeThreads list.
   SigInfo::saveSigHandlers();
+  FreezeTrace::step("save_handlers");
 
   /* Do this once, same for all threads.  But restore for each thread. */
   if (TLSInfo_HaveThreadSysinfoOffset()) {
@@ -357,7 +359,9 @@ ThreadList::writeCkpt()
   // const ssize_t pagesize = Util::pageSize();
   // ASSERT_EQ(sizeof(header) % pagesize, 0ul);
 
+  FreezeTrace::step("checkpoint_header");
   CkptSerializer::writeCkptImage(header, ckptFilename);
+  FreezeTrace::step("parent_finish");
 }
 
 /*************************************************************************
@@ -448,21 +452,28 @@ checkpointhread(void *dummy)
     restoreInProgress = false;
 
     ExperimentMetrics::startCheckpoint();
+    FreezeTrace::arm();
     const int64_t freezeStart = ExperimentMetrics::sample();
+    FreezeTrace::last = freezeStart;
     ThreadList::suspendThreads();
     const int64_t suspended = ExperimentMetrics::sample();
+    FreezeTrace::step("suspend_ack", suspended);
 
     TRACE("Release locks and wait for exiting threads to die.");
     DmtcpWorker::releaseLocks();
+    FreezeTrace::step("release_locks");
 
     ThreadList::waitForExitingThreads();
+    FreezeTrace::step("wait_exiting_threads");
 
     TRACE("Prepare plugin, etc. for checkpoint");
     DmtcpWorker::preCheckpoint();
+    FreezeTrace::step("prepare_plugins");
 
     // Gather ckpt-thread's TLS state as it could have changed as a result of
     // dlopening libraries with TLS objects.
     TLSInfo_SaveTLSState(ckptThread);
+    FreezeTrace::step("save_tls");
 
     // Save signal mask and capture any pending signals.
     Thread_SaveSigState(ckptThread);
@@ -471,16 +482,26 @@ checkpointhread(void *dummy)
      * in state ST_SUSPENDED).  It's safe to write checkpoint file now.
      */
     const int64_t prepared = ExperimentMetrics::sample();
+    FreezeTrace::step("save_signal_state", prepared);
     ThreadList::writeCkpt();
     const int64_t checkpointWritten = ExperimentMetrics::sample();
+    FreezeTrace::step("checkpoint_return", checkpointWritten);
 
     DmtcpWorker::postCheckpoint();
     const int64_t post = ExperimentMetrics::sample();
+    FreezeTrace::step("notify_running", post);
 
     ThreadList::resumeThreads();
     const int64_t resumed = ExperimentMetrics::sample();
+    FreezeTrace::step("resume_threads", resumed);
     ExperimentMetrics::emitFreeze(freezeStart, suspended, prepared,
                                   checkpointWritten, post, resumed);
+    if (FreezeTrace::enabled) {
+      FreezeTrace::detail.freezeStart = freezeStart;
+      FreezeTrace::detail.suspended = suspended;
+      FreezeTrace::detail.unlock = resumed;
+      FreezeTrace::flush();
+    }
   }
 
   return NULL;
@@ -561,10 +582,13 @@ ThreadList::suspendThreads()
       }
     }
     if (needrescan) {
+      if (FreezeTrace::enabled) ++FreezeTrace::detail.rescans;
       usleep(10);
     }
   } while (needrescan);
   unlock_threads();
+  if (FreezeTrace::enabled) FreezeTrace::detail.threads = numUserThreads;
+  FreezeTrace::step("signal_and_rescan");
 
   for (int i = 0; i < numUserThreads; i++) {
     sem_wait(&semNotifyCkptThread);
