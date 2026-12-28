@@ -17,6 +17,11 @@ namespace dmtcp::ExperimentMetrics {
 
 inline bool active = false;
 
+// Boundary clocks are independent of detailed per-write instrumentation.
+inline bool roleClocks = false;
+inline int64_t stopThreadCpu = -1;
+inline int64_t firstForkCpu = -1;
+
 inline int64_t clockNs(clockid_t clockId = CLOCK_MONOTONIC)
 {
   struct timespec timestamp;

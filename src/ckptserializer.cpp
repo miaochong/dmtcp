@@ -411,7 +411,14 @@ double_fork(bool trace = false)
 
     // 3. Next, we reap that child process (which is now a zombie).
     int status = 0;
-    if (_real_waitpid(pid, &status, 0) == -1) {
+    // The first child never waits for the writer. Its wait4 usage therefore
+    // excludes the second child, which reports its own CPU at publication.
+    struct rusage usage;
+    const auto waited = ExperimentMetrics::roleClocks
+                          ? _real_syscall(SYS_wait4, pid, reinterpret_cast<long>(&status), 0,
+                                          reinterpret_cast<long>(&usage), 0, 0, 0)
+                          : _real_waitpid(pid, &status, 0);
+    if (waited == -1) {
       if (trace) FreezeTrace::detail.forkError = errno;
       WARN_ERRNO(false, "failed to wait for checkpoint child: pid={}", pid);
       sigaction(SIGCHLD, &saved_sigchld_action, NULL);
@@ -423,6 +430,12 @@ double_fork(bool trace = false)
       return FORKED_CKPT_FAILED;
     }
 
+    if (ExperimentMetrics::roleClocks) {
+      const auto ns = [](timeval t) -> int64_t {
+        return static_cast<int64_t>(t.tv_sec) * 1000000000 + t.tv_usec * 1000;
+      };
+      ExperimentMetrics::firstForkCpu = ns(usage.ru_utime) + ns(usage.ru_stime);
+    }
     if (trace) FreezeTrace::step("reap");
     // 4. ... and we then restore the original SIGCHLD handler
     sigaction(SIGCHLD, &saved_sigchld_action, NULL);

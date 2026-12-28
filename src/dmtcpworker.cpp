@@ -380,6 +380,7 @@ void
 DmtcpWorker::configureWindow(bool restarting)
 {
   window = {};
+  ExperimentMetrics::roleClocks = false;
   // A restored image has neither its original controller nor a valid deadline.
   if (restarting) return;
 
@@ -392,6 +393,8 @@ DmtcpWorker::configureWindow(bool restarting)
                               interval == 1000 || interval == 2000),
          "Invalid checkpoint window: ms={} checkpoints={}", interval, window.last);
   window.intervalNs = static_cast<int64_t>(interval) * 1000000;
+  const char *role = getenv("BENCH_ROLE_CLOCKS");
+  ExperimentMetrics::roleClocks = role && strcmp(role, "1") == 0;
 }
 
 void
@@ -400,6 +403,10 @@ DmtcpWorker::recordWindowStop()
   if (!window.last || exitInProgress) return;
   // ProcessInfo advances only in preCheckpoint(), after the suspend barrier.
   const int64_t stopped = ExperimentMetrics::clockNs();
+  if (ExperimentMetrics::roleClocks) {
+    ExperimentMetrics::firstForkCpu = -1;
+    ExperimentMetrics::stopThreadCpu = ExperimentMetrics::clockNs(CLOCK_THREAD_CPUTIME_ID);
+  }
   ASSERT(stopped > 0 && stopped >= window.deadlineNs,
          "Invalid checkpoint stop timestamp");
   char line[96];
@@ -413,6 +420,8 @@ DmtcpWorker::recordWindowResume()
 {
   if (!window.last || exitInProgress) return;
   const int64_t resumed = ExperimentMetrics::clockNs();
+  const int64_t threadCpu = ExperimentMetrics::roleClocks
+                              ? ExperimentMetrics::clockNs(CLOCK_THREAD_CPUTIME_ID) : -1;
   ASSERT(resumed > 0, "Failed to read the checkpoint release clock");
   const auto gen = dmtcp_get_generation();
   window.deadlineNs = gen < window.last ? resumed + window.intervalNs : 0;
@@ -421,7 +430,17 @@ DmtcpWorker::recordWindowResume()
                          "DMTCP_WINDOW %u %" PRId64 " %" PRId64 "\n",
                          gen, resumed, window.deadlineNs);
   ExperimentMetrics::emit(line, n, sizeof(line));
-  if (!window.deadlineNs) window = {};
+  if (ExperimentMetrics::roleClocks) {
+    const int size = snprintf(line, sizeof(line),
+                              "DMTCP_WINDOW_CPU %u %" PRId64 " %" PRId64 " %" PRId64 "\n",
+                              gen, threadCpu, ExperimentMetrics::firstForkCpu,
+                              ExperimentMetrics::stopThreadCpu);
+    ExperimentMetrics::emit(line, size, sizeof(line));
+  }
+  if (!window.deadlineNs) {
+    window = {};
+    ExperimentMetrics::roleClocks = false;
+  }
 }
 
 void
