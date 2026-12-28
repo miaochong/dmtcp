@@ -35,6 +35,7 @@
 #include "constants.h"
 #include "dmtcp.h"
 #include "experimentmetrics.h"
+#include "freezetrace.h"
 #include "guardpages.h"
 #include "incrementalckpt.h"
 #include "processinfo.h"
@@ -567,8 +568,10 @@ untouchedByWriter(int pagemap, const Area &area)
   scan.category_mask = PAGE_IS_SOFT_DIRTY;
   int n;
   do {
+    if (FreezeTrace::enabled) ++FreezeTrace::detail.selfChecks;
     n = _real_syscall(SYS_ioctl, pagemap, PAGEMAP_SCAN, (long)&scan, 0, 0, 0, 0);
   } while (n < 0 && errno == EINTR);
+  if (n < 0 && FreezeTrace::enabled) FreezeTrace::detail.writerErrno = errno;
   return n == 0 && scan.walk_end == scan.end;
 #else
   return false;
@@ -586,6 +589,7 @@ writeSnapshotArea(int fd, Area area, bool residencyScanSafe, IncrementalBase *ba
   mtcp_write_anonymous_pages(fd, area, residencyScanSafe, base, cleanPages);
   if (untouchedByWriter(writerPagemap, area)) return;
 
+  if (FreezeTrace::enabled) ++FreezeTrace::detail.rewrites;
   // Dump code first touched this VMA while emitting it. Replace tentative
   // records with literals, and exclude them as a source in the next image.
   ASSERT_EQ(start, lseek(fd, start, SEEK_SET), "cannot rewind DL3 area");

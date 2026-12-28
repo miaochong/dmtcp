@@ -50,6 +50,7 @@
 #include "constants.h"
 #include "dmtcp.h"
 #include "experimentmetrics.h"
+#include "freezetrace.h"
 #include "incrementalckpt.h"
 #include "procselfmaps.h"
 #include "protectedfds.h"
@@ -153,9 +154,13 @@ resetSoftDirtyPages()
 {
   const int fd = _real_open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
   if (fd < 0) {
+    FreezeTrace::failure("clear_open", errno);
     return false;
   }
+  const auto start = FreezeTrace::now();
   const bool cleared = Util::writeAll(fd, "4", 1) == 1;
+  if (!cleared) FreezeTrace::failure("clear_write", errno);
+  if (start >= 0) FreezeTrace::detail.clearWrite = FreezeTrace::now() - start;
   _real_close(fd);
   return cleared;
 }
@@ -170,12 +175,39 @@ collectParentRanges(ProcSelfMaps &maps, int pagemap, int output, size_t &count)
 {
   const uintptr_t page = reinterpret_cast<uintptr_t>(epochWitness) / 4096;
   uint64_t entry = 0;
-  if (pread(pagemap, &entry, sizeof(entry), page * sizeof(entry)) != sizeof(entry) ||
-      !(entry & (UINT64_C(1) << 55))) return false;
+  const auto begin = FreezeTrace::now();
+  const ssize_t nread = pread(pagemap, &entry, sizeof(entry), page * sizeof(entry));
+  const int readError = nread < 0 ? errno : 0;
+  if (begin >= 0) FreezeTrace::detail.witness = FreezeTrace::now() - begin;
+  if (nread != sizeof(entry) || !(entry & (UINT64_C(1) << 55))) {
+    FreezeTrace::failure(nread == sizeof(entry) ? "epoch_lost" : "witness_read", readError);
+    return false;
+  }
+  // Keep hot counters on the checkpoint thread's stack during the scan.
+  const bool trace = FreezeTrace::enabled;
+  int64_t ioTime = 0, writeTime = 0, calls = 0, vmas = 0, pages = 0, clean = 0;
+  auto finish = [&](bool ok) {
+    if (trace) {
+      auto &m = FreezeTrace::detail;
+      m.ioctlTime = ioTime;
+      m.writes = writeTime;
+      m.calls = calls;
+      m.vmas = vmas;
+      m.pages = pages;
+      m.clean = clean;
+      m.ranges = count;
+      m.bytes = count * sizeof(SoftDirtyRange);
+    }
+    return ok;
+  };
 
   Area area;
   while (maps.getNextArea(&area)) {
     if (!isSoftDirtyCandidate(area)) continue;
+    if (trace) {
+      ++vmas;
+      pages += area.size / 4096;
+    }
     page_region runs[128];
     pm_scan_arg q = {};
     q.size = sizeof(q);
@@ -189,18 +221,39 @@ collectParentRanges(ProcSelfMaps &maps, int pagemap, int output, size_t &count)
     for (q.start = area.__addr; q.start < q.end; q.start = q.walk_end) {
       int n;
       do {
+        const auto start = trace ? ExperimentMetrics::detailClockNs() : -1;
         n = _real_syscall(SYS_ioctl, pagemap, PAGEMAP_SCAN, (long)&q, 0, 0, 0, 0);
+        if (trace) {
+          const int saved = errno;
+          ++calls;
+          ioTime += ExperimentMetrics::detailClockNs() - start;
+          errno = saved;
+        }
       } while (n < 0 && errno == EINTR);
-      if (n < 0 || q.walk_end <= q.start || q.walk_end > q.end) return false;
+      if (n < 0 || q.walk_end <= q.start || q.walk_end > q.end) {
+        FreezeTrace::failure("pagemap_scan", n < 0 ? errno : 0);
+        return finish(false);
+      }
       SoftDirtyRange ranges[128];
-      for (int i = 0; i < n; ++i) ranges[i] = {runs[i].start, runs[i].end};
+      for (int i = 0; i < n; ++i) {
+        ranges[i] = {runs[i].start, runs[i].end};
+        if (trace) clean += (runs[i].end - runs[i].start) / 4096;
+      }
       const size_t bytes = n * sizeof(ranges[0]);
-      if (bytes && _real_syscall(SYS_write, output, (long)ranges, bytes, 0, 0, 0, 0)
-                   != static_cast<ssize_t>(bytes)) return false;
+      if (bytes) {
+        const auto start = trace ? ExperimentMetrics::detailClockNs() : -1;
+        const auto done = _real_syscall(SYS_write, output, (long)ranges, bytes, 0, 0, 0, 0);
+        const int error = done < 0 ? errno : 0;
+        if (trace) writeTime += ExperimentMetrics::detailClockNs() - start;
+        if (done != static_cast<ssize_t>(bytes)) {
+          FreezeTrace::failure("range_write", error);
+          return finish(false);
+        }
+      }
       count += n;
     }
   }
-  return true;
+  return finish(true);
 }
 #endif
 
@@ -215,14 +268,30 @@ prepareChainedEpoch(bool haveBase, bool &cleared)
   // memfd. Materialize its results in the DMTCP allocator after the reset;
   // otherwise scanner bookkeeping could erase its own write history.
   ProcSelfMaps maps;
+  auto &m = FreezeTrace::detail;
+  if (FreezeTrace::enabled) m.maps = FreezeTrace::now() - begin;
 #if defined(PAGEMAP_SCAN) && defined(PAGE_IS_SOFT_DIRTY) && defined(SYS_memfd_create)
   if (haveBase && !Util::readBooleanEnv(ENV_VAR_DISABLE_PAGEMAP_SCAN, false)) {
+    const auto first = FreezeTrace::now();
     ranges = _real_syscall(SYS_memfd_create, (long)"dl3-clean-ranges", MFD_CLOEXEC, 0, 0, 0, 0, 0);
+    if (ranges < 0) FreezeTrace::failure("memfd", errno);
+    const auto second = FreezeTrace::now();
     const int pm = _real_open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (pm < 0) FreezeTrace::failure("pagemap_open", errno);
+    if (FreezeTrace::enabled) {
+      m.pagemapOpen = FreezeTrace::now() - second;
+      m.memfdOpen = second - first;
+      m.scanAttempted = ranges >= 0 && pm >= 0;
+    }
     if (ranges >= 0 && pm >= 0) scanned = collectParentRanges(maps, pm, ranges, count);
     if (pm >= 0) _real_close(pm);
+  } else if (haveBase) {
+    FreezeTrace::failure("scan_disabled");
   }
+#else
+  if (haveBase) FreezeTrace::failure("scan_unavailable");
 #endif
+  if (FreezeTrace::enabled && haveBase) m.scanOk = scanned;
   const auto reset = ExperimentMetrics::sample();
   cleared = resetSoftDirtyPages();
   if (cleared) epochWitness[0] = 1;
@@ -230,13 +299,17 @@ prepareChainedEpoch(bool haveBase, bool &cleared)
     ExperimentMetrics::freezeDetail.softScan = ExperimentMetrics::interval(begin, reset);
     ExperimentMetrics::freezeDetail.softClear = ExperimentMetrics::interval(reset, ExperimentMetrics::sample());
   }
-  if (cleared && scanned) {
+  const bool materialize = cleared && scanned;
+  const auto readBegin = materialize ? FreezeTrace::now() : -1;
+  if (materialize) {
     cleanPages.resize(count);
     const size_t bytes = count * sizeof(SoftDirtyRange);
     scanned = lseek(ranges, 0, SEEK_SET) == 0 &&
               (!bytes || Util::readAll(ranges, cleanPages.data(), bytes) == static_cast<ssize_t>(bytes));
   }
+  if (materialize && !scanned) FreezeTrace::failure("range_readback", errno);
   if (ranges >= 0) _real_close(ranges);
+  if (readBegin >= 0) m.readback = FreezeTrace::now() - readBegin;
   return cleared && scanned;
 }
 
@@ -305,7 +378,7 @@ allow_delivery_of_one_sigchld()
 
 // returns FORKED_PARENT, FORKED_GRANDCHILD, FORKED_CKPT_FAILED
 static forked_rc_t
-double_fork()
+double_fork(bool trace = false)
 {
   pid_t pid;
   // 0. This assumes SIGCHLD is already blocked.  This works during checkpoint.
@@ -316,19 +389,30 @@ double_fork()
   struct sigaction trivial_sigchld_action;
   set_trivial_sigchld_action(&trivial_sigchld_action);
   sigaction(SIGCHLD, &trivial_sigchld_action, &saved_sigchld_action);
+  const auto cpu = trace ? FreezeTrace::clockNs(CLOCK_THREAD_CPUTIME_ID) : -1;
+  if (trace) FreezeTrace::step("fork_setup");
   pid = _real_sys_fork();
   if (pid == -1) {
+    if (trace) FreezeTrace::detail.forkError = errno;
     sigaction(SIGCHLD, &saved_sigchld_action, NULL);
     return FORKED_CKPT_FAILED;
   }
 
   if (pid > 0) {
+    if (trace) {
+      FreezeTrace::step("fork1");
+      FreezeTrace::detail.fork1Cpu = FreezeTrace::interval(
+        cpu, FreezeTrace::clockNs(CLOCK_THREAD_CPUTIME_ID));
+      FreezeTrace::step("before_signal_wait");
+    }
     // 2. Allow delivery of just one SIGCHLD (due to the child that did _exit())
     allow_delivery_of_one_sigchld();
+    if (trace) FreezeTrace::step("sigchld_wait");
 
     // 3. Next, we reap that child process (which is now a zombie).
     int status = 0;
     if (_real_waitpid(pid, &status, 0) == -1) {
+      if (trace) FreezeTrace::detail.forkError = errno;
       WARN_ERRNO(false, "failed to wait for checkpoint child: pid={}", pid);
       sigaction(SIGCHLD, &saved_sigchld_action, NULL);
       return FORKED_CKPT_FAILED;
@@ -339,14 +423,20 @@ double_fork()
       return FORKED_CKPT_FAILED;
     }
 
+    if (trace) FreezeTrace::step("reap");
     // 4. ... and we then restore the original SIGCHLD handler
     sigaction(SIGCHLD, &saved_sigchld_action, NULL);
     return FORKED_CKPT_PARENT;
   } else {
+    const auto begin = trace ? FreezeTrace::now() : -1;
     pid = _real_sys_fork();
     ASSERT_NE(-1, pid, "failed second checkpoint fork");
     if (pid > 0) {
       _exit(EXIT_SUCCESS); // Child process exits, delivers SIGCHLD
+    }
+    if (trace) {
+      FreezeTrace::detail.fork2Return = FreezeTrace::now();
+      FreezeTrace::detail.fork2Begin = begin;
     }
     return FORKED_CKPT_GRANDCHILD;
   }
@@ -498,7 +588,7 @@ test_and_prepare_for_forked_ckpt()
     return FORKED_CKPT_FAILED;
   }
 
-  return double_fork();
+  return double_fork(FreezeTrace::enabled);
 }
 
 int
@@ -593,6 +683,7 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
 {
   TRACE("Thread performing checkpoint.");
   createCkptDir();
+  FreezeTrace::step("dir");
   const char *incremental = getenv(ENV_VAR_INCREMENTAL_CKPT);
   const bool forkEnabled = getenv(ENV_VAR_FORKED_CKPT) != NULL;
   const bool chained = incremental && Util::strEquals(incremental, "3");
@@ -622,6 +713,13 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
                         (!chained || incrementalBasePath != nativePath + ".delta") &&
                         realpath(incrementalBasePath.c_str(), basePath) &&
                         base.open(basePath, chained, chained ? &previousCheckpointHeader : nullptr);
+  if (FreezeTrace::enabled && chained) {
+    FreezeTrace::detail.layers = base.layerCount();
+    FreezeTrace::detail.haveBase = haveBase;
+    if (!incrementalMode) FreezeTrace::failure("unsupported");
+    else if (!haveBase && !incrementalBasePath.empty()) FreezeTrace::failure("base_lookup", errno);
+    else if (!haveBase && dmtcp_get_generation() > 1) FreezeTrace::failure("no_tracked_base");
+  }
   if (chained && incrementalMode && !incrementalBasePath.empty() && !haveBase) {
     WARN(false, "Previous DL3 checkpoint chain is unavailable; starting a full image: {}",
          incrementalBasePath);
@@ -634,7 +732,12 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
   const bool trackedChain = chained && incrementalMode;
   bool clearedBeforeFork = false;
   if (trackedChain) {
+    const auto epochStart = FreezeTrace::now();
     writeDelta = prepareChainedEpoch(haveBase, clearedBeforeFork);
+    if (epochStart >= 0) {
+      FreezeTrace::detail.epoch = FreezeTrace::now() - epochStart;
+      FreezeTrace::detail.resetOk = clearedBeforeFork;
+    }
     WARN(!haveBase || writeDelta, "Cannot establish clean pages for this epoch; writing full checkpoint");
   } else if (trackSoftDirty && softDirtyTrackedPid == pid && (!incrementalMode || haveBase)) {
     const int64_t scanBegin = ExperimentMetrics::sample();
@@ -648,11 +751,18 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
   }
 
   const int64_t forkBegin = ExperimentMetrics::sample();
+  FreezeTrace::step("before_fork", forkBegin);
   forked_ckpt_status = test_and_prepare_for_forked_ckpt();
+  if (FreezeTrace::enabled) {
+    if (forked_ckpt_status == FORKED_CKPT_FAILED) FreezeTrace::failure("fork", FreezeTrace::detail.forkError);
+    FreezeTrace::detail.role = forked_ckpt_status == FORKED_CKPT_PARENT ? "parent" :
+      forked_ckpt_status == FORKED_CKPT_GRANDCHILD ? "writer" : "sync";
+  }
   if (forked_ckpt_status == FORKED_CKPT_PARENT) {
     if (forkBegin >= 0) {
-      ExperimentMetrics::freezeDetail.fork =
-        ExperimentMetrics::interval(forkBegin, ExperimentMetrics::sample());
+      const auto forkEnd = ExperimentMetrics::sample();
+      ExperimentMetrics::freezeDetail.fork = ExperimentMetrics::interval(forkBegin, forkEnd);
+      FreezeTrace::step("restore_sigchld", forkEnd);
     }
     // DL3 already reset the live process before taking the CoW snapshot.
     if (trackedChain) {
@@ -747,6 +857,8 @@ CkptSerializer::writeCkptImage(DmtcpCkptHeader ckptHdr,
     ASSERT_NE(-1, rename(tempPath.c_str(), finalPath.c_str()),
       "failed to rename checkpoint image: from={} to={}", tempPath, finalPath);
 
+    const auto renamed = FreezeTrace::now();
+    if (FreezeTrace::enabled) FreezeTrace::writer(renamed, finalPath.c_str());
     ExperimentMetrics::endWriter(pid, writeDelta);
 
     // Use _exit() instead of exit() to avoid popping atexit() handlers

@@ -271,6 +271,8 @@ public:
     return true;
   }
 
+  size_t layerCount() const { return _layers.size(); }
+
   size_t range(uintptr_t addr, size_t limit, off_t *offset)
   {
     // The emitted offset always belongs to the expanded immediate parent.

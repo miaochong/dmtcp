@@ -10,6 +10,7 @@
 #include "config.h"
 #include "dmtcp.h"
 #include "dmtcpalloc.h"
+#include "freezetrace.h"
 #include "plugininfo.h"
 #include "util.h"
 #include "dmtcp_assert.h"
@@ -265,7 +266,12 @@ PluginManager::eventHook(DmtcpEvent_t event, DmtcpEventData_t *data)
     // (i) pre-checkpoint, (ii) resume event, and (iii) restart; respectively.
     for (size_t i = 0; i < pluginManager->pluginInfos.size(); i++) {
       if (pluginManager->pluginInfos[i]->event_hook) {
+        const auto start = event == DMTCP_EVENT_PRECHECKPOINT ? FreezeTrace::now() : -1;
         pluginManager->pluginInfos[i]->event_hook(event, data);
+        if (start >= 0) {
+          FreezeTrace::span("pre", pluginManager->pluginInfos[i]->pluginName.c_str(),
+                            start, FreezeTrace::now());
+        }
       }
     }
     break;
@@ -295,7 +301,12 @@ PluginManager::eventHook(DmtcpEvent_t event, DmtcpEventData_t *data)
     // is required to support layered software.  See the related comment, above.
     for (int i = pluginManager->pluginInfos.size() - 1; i >= 0; i--) {
       if (pluginManager->pluginInfos[i]->event_hook) {
+        const auto start = event == DMTCP_EVENT_RESUME ? FreezeTrace::now() : -1;
         pluginManager->pluginInfos[i]->event_hook(event, data);
+        if (start >= 0) {
+          FreezeTrace::span("post", pluginManager->pluginInfos[i]->pluginName.c_str(),
+                            start, FreezeTrace::now());
+        }
       }
     }
     break;
