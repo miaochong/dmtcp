@@ -29,6 +29,9 @@ To install DMTCP, see [INSTALL.md](INSTALL.md).
 
 For an overview DMTCP, see [QUICK-START.md](QUICK-START.md).
 
+The fork-enabled experimental build supports a
+[single-peer checkpoint window](doc/checkpoint-window.md) for external controllers.
+
 For the license, see [COPYING](COPYING).
 
 For more information on DMTCP, see: [http://dmtcp.sourceforge.net](http://dmtcp.sourceforge.net).

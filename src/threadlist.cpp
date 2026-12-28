@@ -429,6 +429,7 @@ checkpointhread(void *dummy)
   TRACE("Saved checkpoint-thread restart context: tid={} saved_sp={}",
         curThread->tid, curThread->saved_sp);
 
+  DmtcpWorker::configureWindow(!originalstartup);
   if (originalstartup) {
     originalstartup = false;
   } else {
@@ -591,7 +592,14 @@ ThreadList::suspendThreads()
   FreezeTrace::step("signal_and_rescan");
 
   for (int i = 0; i < numUserThreads; i++) {
-    sem_wait(&semNotifyCkptThread);
+    int rc;
+    do {
+      rc = sem_wait(&semNotifyCkptThread);
+    } while (rc == -1 && errno == EINTR);
+    ASSERT_ERRNO(rc == 0, "Failed to receive user thread suspension acknowledgement");
+  }
+  if (curThread == ckptThread) {
+    DmtcpWorker::recordWindowStop();
   }
 
   ASSERT_NOT_NULL(activeThreads);
@@ -639,6 +647,9 @@ ThreadList::resumeThreads()
 {
   TRACE("resuming user threads");
   ASSERT_LOCK_SUCCESS(DmtcpRWLockUnlock(&threadResumeLock));
+  if (curThread == ckptThread) {
+    DmtcpWorker::recordWindowResume();
+  }
 }
 
 /*************************************************************************

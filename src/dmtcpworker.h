@@ -38,6 +38,10 @@ namespace DmtcpWorker
   void waitForSuspendMessage();
   void acknowledgeSuspendMsg();
 
+  void configureWindow(bool restarting);
+  void recordWindowStop();
+  void recordWindowResume();
+
   void waitForCheckpointRequest();
   void releaseLocks();
   void preCheckpoint();

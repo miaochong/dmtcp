@@ -20,6 +20,7 @@
  ****************************************************************************/
 
 #include "dmtcpworker.h"
+#include <charconv>
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -353,6 +354,76 @@ DmtcpWorker::isExitInProgress()
   return exitInProgress;
 }
 
+// Only the checkpoint thread accesses this state. One fresh coordinator,
+// one peer, and one controller issuing a blocking request per generation.
+namespace {
+struct {
+  uint32_t last = 0;
+  int64_t intervalNs = 0;
+  int64_t deadlineNs = 0;
+} window;
+
+uint32_t
+windowArgument(const char *value, const char *name)
+{
+  ASSERT(value != nullptr, "Missing window parameter {}", name);
+  uint32_t result = 0;
+  const char *end = value + strlen(value);
+  const auto parsed = std::from_chars(value, end, result);
+  ASSERT(parsed.ec == std::errc() && parsed.ptr == end,
+         "Invalid window parameter {}={}", name, value);
+  return result;
+}
+}
+
+void
+DmtcpWorker::configureWindow(bool restarting)
+{
+  window = {};
+  // A restored image has neither its original controller nor a valid deadline.
+  if (restarting) return;
+
+  const char *ms = getenv("DMTCP_EXPERIMENT_WINDOW_MS");
+  const char *count = getenv("DMTCP_EXPERIMENT_CHECKPOINTS");
+  if (!ms && !count) return;
+  const auto interval = windowArgument(ms, "DMTCP_EXPERIMENT_WINDOW_MS");
+  window.last = windowArgument(count, "DMTCP_EXPERIMENT_CHECKPOINTS");
+  ASSERT(window.last >= 2 && (interval == 100 || interval == 500 ||
+                              interval == 1000 || interval == 2000),
+         "Invalid checkpoint window: ms={} checkpoints={}", interval, window.last);
+  window.intervalNs = static_cast<int64_t>(interval) * 1000000;
+}
+
+void
+DmtcpWorker::recordWindowStop()
+{
+  if (!window.last || exitInProgress) return;
+  // ProcessInfo advances only in preCheckpoint(), after the suspend barrier.
+  const int64_t stopped = ExperimentMetrics::clockNs();
+  ASSERT(stopped > 0 && stopped >= window.deadlineNs,
+         "Invalid checkpoint stop timestamp");
+  char line[96];
+  const int n = snprintf(line, sizeof(line), "DMTCP_WINDOW_STOP %u %" PRId64 "\n",
+                         dmtcp_get_generation() + 1, stopped);
+  ExperimentMetrics::emit(line, n, sizeof(line));
+}
+
+void
+DmtcpWorker::recordWindowResume()
+{
+  if (!window.last || exitInProgress) return;
+  const int64_t resumed = ExperimentMetrics::clockNs();
+  ASSERT(resumed > 0, "Failed to read the checkpoint release clock");
+  const auto gen = dmtcp_get_generation();
+  window.deadlineNs = gen < window.last ? resumed + window.intervalNs : 0;
+  char line[128];
+  const int n = snprintf(line, sizeof(line),
+                         "DMTCP_WINDOW %u %" PRId64 " %" PRId64 "\n",
+                         gen, resumed, window.deadlineNs);
+  ExperimentMetrics::emit(line, n, sizeof(line));
+  if (!window.deadlineNs) window = {};
+}
+
 void
 DmtcpWorker::waitForPreSuspendMessage()
 {
@@ -373,6 +444,10 @@ DmtcpWorker::waitForPreSuspendMessage()
   ASSERT(msg.type == DMT_DO_CHECKPOINT,
          "unexpected coordinator message while waiting for checkpoint: type={}",
          msg.type);
+  if (window.last) {
+    ASSERT(msg.compGroup.computationGeneration() == dmtcp_get_generation() + 1,
+           "Unexpected checkpoint generation in window mode");
+  }
 
   const char *traceFlag = getenv("DMTCP_FREEZE_DETAIL");
   if (traceFlag && strcmp(traceFlag, "1") == 0) {
@@ -396,6 +471,17 @@ DmtcpWorker::waitForPreSuspendMessage()
   exitAfterCkpt = msg.exitAfterCkpt;
 }
 
+static void
+suspendBarrier()
+{
+  TRACE("Waiting for DMT:SUSPEND barrier");
+  if (!CoordinatorAPI::waitForBarrier("DMT:SUSPEND")) {
+    ASSERT(exitInProgress,
+           "DMT:SUSPEND barrier failed while exit is not in progress");
+    DmtcpWorker::ckptThreadPerformExit();
+  }
+}
+
 void
 DmtcpWorker::waitForCheckpointRequest()
 {
@@ -408,7 +494,22 @@ DmtcpWorker::waitForCheckpointRequest()
   PluginManager::eventHook(DMTCP_EVENT_RUNNING_AFTER_RESUME);
   PluginManager::eventHook(DMTCP_EVENT_RUNNING_AFTER_RESTART);
 
-  waitForPreSuspendMessage();
+  if (window.deadlineNs) {
+    // Stop application threads even when the preceding writer is still busy.
+    // No coordinator state or generation changes until the controller sends
+    // its regular checkpoint request after both the stop and publication.
+    const timespec deadline = {
+      static_cast<time_t>(window.deadlineNs / 1000000000),
+      static_cast<long>(window.deadlineNs % 1000000000)
+    };
+    int rc;
+    do {
+      rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr);
+    } while (rc == EINTR);
+    ASSERT(rc == 0, "Checkpoint window sleep failed: {}", rc);
+  } else {
+    waitForPreSuspendMessage();
+  }
 
   WorkerState::setCurrentState(WorkerState::PRESUSPEND);
 
@@ -427,12 +528,7 @@ DmtcpWorker::waitForCheckpointRequest()
   TRACE("Preparing to acquire locks before DMT:SUSPEND barrier");
   ThreadSync::acquireLocks();
 
-  TRACE("Waiting for DMT:SUSPEND barrier");
-  if (!CoordinatorAPI::waitForBarrier("DMT:SUSPEND")) {
-    ASSERT(exitInProgress,
-           "DMT:SUSPEND barrier failed while exit is not in progress");
-    ckptThreadPerformExit();
-  }
+  if (!window.deadlineNs) suspendBarrier();
 
   TRACE("Starting checkpoint, suspending threads...");
 }
@@ -442,6 +538,14 @@ void
 DmtcpWorker::releaseLocks()
 {
   TRACE("Threads suspended");
+  if (window.deadlineNs) {
+    // Every application thread has acknowledged suspension. Keep the native
+    // resume lock held across the handoff and the checkpoint, so no user
+    // instruction can run while waiting for the prior generation to commit.
+    waitForPreSuspendMessage();
+    suspendBarrier();
+    FreezeTrace::step("window_handoff");
+  }
   WorkerState::setCurrentState(WorkerState::SUSPENDED);
 
   ThreadSync::releaseLocks();
@@ -469,9 +573,11 @@ DmtcpWorker::preCheckpoint()
   SharedData::prepareForCkpt();
   FreezeTrace::step("shared_data");
 
-  uint32_t numPeers;
+  uint32_t numPeers = 0;
   TRACE("Waiting for DMT_CHECKPOINT barrier");
   CoordinatorAPI::waitForBarrier("DMT:CHECKPOINT", &numPeers);
+  ASSERT(!window.last || numPeers == 1,
+         "Checkpoint windows require one peer: peers={}", numPeers);
   FreezeTrace::step("checkpoint_barrier");
   TRACE("Computation information: numPeers={}", numPeers);
 
